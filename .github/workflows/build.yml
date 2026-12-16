@@ -1,4 +1,8 @@
-# Builds the mod jar with ngspice bundled for every platform.
+# Builds the mod jar with ngspice bundled for Windows and Linux.
+#
+# macOS was dropped in 2.0.0: GitHub's Apple Silicon runners were often
+# unavailable and held up every build. There the mod uses an ngspice the
+# player installs; build-ngspice-unix.sh can still build macOS by hand.
 #
 # Each ngspice job produces one ngspice-dist/<platform> folder, smoke-tests it
 # on that platform and uploads it. The test job runs the mod's tests on every
@@ -58,34 +62,6 @@ jobs:
           path: ngspice-dist/${{ matrix.platform }}
           if-no-files-found: error
 
-  ngspice-macos:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: macos-aarch64
-            runner: macos-15
-          - platform: macos-x86_64
-            runner: macos-15-intel
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/cache@v6
-        id: cache
-        with:
-          path: ngspice-dist/${{ matrix.platform }}
-          key: ngspice-${{ env.NGSPICE_VERSION }}-${{ matrix.platform }}-${{ hashFiles('ngspice/build-ngspice-unix.sh') }}
-      - name: Build ngspice
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: bash ngspice/build-ngspice-unix.sh ${{ matrix.platform }} ngspice-dist/${{ matrix.platform }}
-      - name: Smoke test
-        run: bash ngspice/smoke-test.sh ${{ matrix.platform }} ngspice-dist/${{ matrix.platform }}
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ngspice-${{ matrix.platform }}
-          path: ngspice-dist/${{ matrix.platform }}
-          if-no-files-found: error
-
   # The official ngspice Windows build, repackaged and tested on Windows.
   ngspice-windows:
     runs-on: windows-2025
@@ -113,7 +89,7 @@ jobs:
   # The unit tests, and the simulation tests against this platform's ngspice
   # build: path handling, line endings and process control differ per OS.
   test:
-    needs: [ngspice-linux, ngspice-macos, ngspice-windows]
+    needs: [ngspice-linux, ngspice-windows]
     strategy:
       fail-fast: false
       matrix:
@@ -122,10 +98,6 @@ jobs:
             runner: ubuntu-24.04
           - platform: linux-aarch64
             runner: ubuntu-24.04-arm
-          - platform: macos-aarch64
-            runner: macos-15
-          - platform: macos-x86_64
-            runner: macos-15-intel
           - platform: windows-x86_64
             runner: windows-2025
     runs-on: ${{ matrix.runner }}
@@ -162,7 +134,7 @@ jobs:
           if-no-files-found: ignore
 
   mod:
-    needs: [ngspice-linux, ngspice-macos, ngspice-windows, test]
+    needs: [ngspice-linux, ngspice-windows, test]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -188,7 +160,7 @@ jobs:
       - name: Check that every platform is in the jar
         run: |
           jar=$(ls build/libs/*.jar | head -n1)
-          for p in windows-x86_64 linux-x86_64 linux-aarch64 macos-aarch64 macos-x86_64; do
+          for p in windows-x86_64 linux-x86_64 linux-aarch64; do
             unzip -l "$jar" "ngspice/$p/MANIFEST" > /dev/null || { echo "missing ngspice for $p" >&2; exit 1; }
           done
       - uses: actions/upload-artifact@v7

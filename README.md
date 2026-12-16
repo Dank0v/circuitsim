@@ -2,7 +2,7 @@
 
 > **This mod was built entirely with AI assistance.**
 
-CircuitSim is a Minecraft Forge mod for version **1.20.1** that lets you build and simulate real electronic circuits inside the game. Place component blocks in the world, connect them with wires, and right-click the **Simulate Block** to run a full SPICE simulation powered by [ngspice](https://ngspice.sourceforge.io/), which comes inside the mod: there is nothing else to install.
+CircuitSim is a Minecraft Forge mod for version **1.20.1** that lets you build and simulate real electronic circuits inside the game. Place component blocks in the world, connect them with wires, and right-click the **Simulate Block** to run a full SPICE simulation powered by [ngspice](https://ngspice.sourceforge.io/), which comes inside the mod for Windows and Linux: there is nothing else to install.
 
 **Non-inverting amplifier** — an op-amp circuit built from blocks and simulated live.
 
@@ -47,7 +47,7 @@ See the [Wiki](https://github.com/Dank0v/circuitsim/wiki) for the full guides.
 - Minecraft Forge **47.3.0**
 - Java **17**
 
-ngspice is bundled for Windows (x64), Linux (x64 and ARM64) and macOS (Apple Silicon and Intel). On any other system, install [ngspice](https://ngspice.sourceforge.io/) and put `ngspice` on your `PATH`; the mod uses that one instead.
+ngspice is bundled for Windows (x64) and Linux (x64 and ARM64). On macOS or any other system, install [ngspice](https://ngspice.sourceforge.io/) and put `ngspice` on your `PATH`, or set its full path as `executable` in the [settings](#settings); the mod uses that one instead.
 
 ---
 
@@ -76,7 +76,7 @@ The first simulation unpacks ngspice into a `circuitsim` folder in your game fol
    # platforms: linux-x86_64, linux-aarch64, macos-aarch64, macos-x86_64
    ngspice/build-ngspice-unix.sh linux-x86_64 ngspice-dist/linux-x86_64
    ```
-   Build Linux binaries on an old distribution so they run on newer ones; the [GitHub Actions workflow](.github/workflows/build.yml) uses AlmaLinux 8 and builds all five platforms plus the jar.
+   Build Linux binaries on an old distribution so they run on newer ones; the [GitHub Actions workflow](.github/workflows/build.yml) uses AlmaLinux 8 and builds the jar with the Windows and both Linux builds.
 4. Build the mod using the Gradle wrapper:
    ```bash
    # Windows
@@ -89,7 +89,7 @@ The first simulation unpacks ngspice into a `circuitsim` folder in your game fol
 6. Drop that `.jar` into your Minecraft `mods/` folder.
 7. Launch the game.
 
-`build` runs the tests first (`./gradlew test` runs only them): netlists compared against `src/test/resources/golden/`, real simulations in the ngspice of `ngspice-dist/` (skipped when there is none for your platform), the server-command rules, packet splitting, the block assets, and a check that nothing a dedicated server loads reaches client-only code. After an intended change to the netlists, `./gradlew test -PupdateGolden` rewrites the expected files: review that diff before you commit it. `-PtestOutput` shows what the tests print. The GitHub Actions workflow runs the tests on all five platforms, with that platform's ngspice, before it builds the jar.
+`build` runs the tests first (`./gradlew test` runs only them): netlists compared against `src/test/resources/golden/`, real simulations in the ngspice of `ngspice-dist/` (skipped when there is none for your platform), the server-command rules, packet splitting, the block assets, and a check that nothing a dedicated server loads reaches client-only code. After an intended change to the netlists, `./gradlew test -PupdateGolden` rewrites the expected files: review that diff before you commit it. `-PtestOutput` shows what the tests print. The GitHub Actions workflow runs the tests on Windows and both Linux platforms, each with its own ngspice, before it builds the jar.
 
 ### Settings
 
