@@ -24,6 +24,7 @@ env:
 jobs:
   ngspice-linux:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - platform: linux-x86_64
@@ -45,7 +46,7 @@ jobs:
         run: |
           docker run --rm -e NGSPICE_VERSION -v "$PWD:/src" -w /src almalinux:8 bash -c '
             set -e
-            dnf -y -q install gcc gcc-c++ make binutils
+            dnf -y -q install gcc gcc-c++ make binutils diffutils
             bash ngspice/build-ngspice-unix.sh ${{ matrix.platform }} ngspice-dist/${{ matrix.platform }}'
           sudo chown -R "$(id -u):$(id -g)" ngspice-dist
       # Runs on the newer Ubuntu host, outside the build container.
@@ -59,6 +60,7 @@ jobs:
 
   ngspice-macos:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - platform: macos-aarch64

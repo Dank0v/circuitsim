@@ -22,6 +22,12 @@ set -euo pipefail
 
 PLATFORM="${1:?usage: $0 <platform> <output-dir>}"
 OUT="${2:?usage: $0 <platform> <output-dir>}"
+# The build runs in a temporary folder: a relative output folder must be made
+# absolute now, or the result lands in that folder and is deleted with it.
+case "$OUT" in
+  /*) ;;
+  *) OUT="$PWD/$OUT" ;;
+esac
 VERSION="${NGSPICE_VERSION:-47}"
 SHA256="${NGSPICE_SHA256:-894e649651f1838a14095e5a5439e7d3aa63e87ede14d283173fda4fcdef675f}"
 CODEMODELS="spice2poly analog digital xtradev xtraevt table tlines"
@@ -65,7 +71,9 @@ tar xzf "$TARBALL" -C "$WORK"
 mkdir "$WORK/build"
 cd "$WORK/build"
 
-"$WORK/ngspice-$VERSION/configure" \
+# Their output, thousands of compiler warnings included, goes to log files;
+# when a step fails, its errors and the end of its log are shown.
+if ! "$WORK/ngspice-$VERSION/configure" \
   --prefix=/opt/ngspice \
   --disable-debug \
   --enable-xspice \
@@ -73,9 +81,19 @@ cd "$WORK/build"
   --with-x=no \
   --with-readline=no \
   --with-fftw3=no \
-  > configure.log
+  > configure.log 2>&1; then
+  echo "configure failed. The end of its output, then of config.log:" >&2
+  tail -n 30 configure.log >&2
+  tail -n 60 config.log >&2 || true
+  exit 1
+fi
 
-make -j"$JOBS" > make.log
+if ! make -j"$JOBS" > make.log 2>&1; then
+  echo "make failed. Its first errors, then the end of its output:" >&2
+  grep -E -m 30 'error|Error' make.log >&2 || true
+  tail -n 40 make.log >&2
+  exit 1
+fi
 
 rm -rf "$OUT"
 mkdir -p "$OUT/bin" "$OUT/lib/ngspice"
