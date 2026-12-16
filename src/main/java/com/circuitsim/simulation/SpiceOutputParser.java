@@ -20,9 +20,9 @@ public class SpiceOutputParser {
                 || line.startsWith("Error:") || line.startsWith("*")
                 || line.startsWith(".") || line.startsWith("No.")
                 || line.startsWith("---") || line.startsWith("===")
-                || line.toLowerCase().startsWith("index")
-                || line.toLowerCase().startsWith("node")
-                || line.toLowerCase().startsWith("initial")) {
+                || line.toLowerCase(java.util.Locale.ROOT).startsWith("index")
+                || line.toLowerCase(java.util.Locale.ROOT).startsWith("node")
+                || line.toLowerCase(java.util.Locale.ROOT).startsWith("initial")) {
                 continue;
             }
 
@@ -37,13 +37,13 @@ public class SpiceOutputParser {
                         int nodeNum = Integer.parseInt(key);
                         double voltage = Double.parseDouble(val);
                         String label = probeLabels.getOrDefault(nodeNum, String.valueOf(nodeNum));
-                        results.add(String.format("Node %d (%s): %.6f V", nodeNum, label, voltage));
+                        results.add(String.format(java.util.Locale.ROOT, "Node %d (%s): %.6f V", nodeNum, label, voltage));
                     } catch (NumberFormatException e1) {
                         // Try as branch current: "v1#branch = -2.500000e-03"
                         if (key.contains("#branch")) {
                             try {
                                 double current = Double.parseDouble(val);
-                                results.add(String.format("Branch %s: %.6f A", key, current));
+                                results.add(String.format(java.util.Locale.ROOT, "Branch %s: %.6f A", key, current));
                             } catch (NumberFormatException e2) {
                                 // Skip unparseable line
                             }
@@ -60,7 +60,7 @@ public class SpiceOutputParser {
 
             for (String rawLine : lines) {
                 String line = rawLine.trim();
-                if (line.toLowerCase().startsWith("index")) {
+                if (line.toLowerCase(java.util.Locale.ROOT).startsWith("index")) {
                     headers = Arrays.asList(line.split(" +"));
                     inTable = true;
                     continue;
@@ -72,18 +72,18 @@ public class SpiceOutputParser {
                         for (int i = 1; i < values.length && i < headers.size(); i++) {
                             String header = headers.get(i);
                             String value = values[i];
-                            String lowerHeader = header.toLowerCase();
+                            String lowerHeader = header.toLowerCase(java.util.Locale.ROOT);
                             if (lowerHeader.startsWith("v(")) {
                                 String nodeStr = header.replace("v(", "").replace("V(", "").replace(")", "");
                                 try {
                                     int node = Integer.parseInt(nodeStr);
                                     String label = probeLabels.getOrDefault(node, nodeStr);
-                                    results.add(String.format("Node %s (%s): %s V", nodeStr, label, value));
+                                    results.add(String.format(java.util.Locale.ROOT, "Node %s (%s): %s V", nodeStr, label, value));
                                 } catch (NumberFormatException e) {
-                                    results.add(String.format("Voltage %s: %s V", header, value));
+                                    results.add(String.format(java.util.Locale.ROOT, "Voltage %s: %s V", header, value));
                                 }
                             } else if (lowerHeader.contains("#branch") || lowerHeader.startsWith("i(")) {
-                                results.add(String.format("Current %s: %s A", header, value));
+                                results.add(String.format(java.util.Locale.ROOT, "Current %s: %s A", header, value));
                             }
                         }
                     } catch (NumberFormatException | ArrayIndexOutOfBoundsException e) {
@@ -97,7 +97,7 @@ public class SpiceOutputParser {
         if (results.isEmpty()) {
             for (int i = 0; i < lines.size(); i++) {
                 String line = lines.get(i).trim();
-                if (line.toLowerCase().contains("node") && line.toLowerCase().contains("voltage")) {
+                if (line.toLowerCase(java.util.Locale.ROOT).contains("node") && line.toLowerCase(java.util.Locale.ROOT).contains("voltage")) {
                     // Next lines should be node voltage pairs
                     for (int j = i + 1; j < lines.size(); j++) {
                         String dataLine = lines.get(j).trim();
@@ -110,9 +110,9 @@ public class SpiceOutputParser {
                                 double voltage = Double.parseDouble(parts[parts.length - 1].trim());
                                 String nodeName = parts[0].trim();
                                 if (!nodeName.contains("#branch")) {
-                                    results.add(String.format("%s: %.6f V", nodeName, voltage));
+                                    results.add(String.format(java.util.Locale.ROOT, "%s: %.6f V", nodeName, voltage));
                                 } else {
-                                    results.add(String.format("%s: %.6f A", nodeName, voltage));
+                                    results.add(String.format(java.util.Locale.ROOT, "%s: %.6f A", nodeName, voltage));
                                 }
                             } catch (NumberFormatException e) {
                                 // Skip

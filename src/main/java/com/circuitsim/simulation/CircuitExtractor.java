@@ -230,7 +230,7 @@ public class CircuitExtractor {
                 if (level.getBlockEntity(pos) instanceof com.circuitsim.blockentity.ComponentBlockEntity be) {
                     text = be.getCommands();
                     if (text == null || text.isBlank()) {
-                        String[] legacy = com.circuitsim.screen.ParametricEditScreen.parseSpec(be.getLabel());
+                        String[] legacy = ParamSpec.parseLegacySpec(be.getLabel());
                         text = legacy[0].isEmpty() ? "" : legacy[0] + " = " + legacy[1];
                     }
                 }
@@ -915,7 +915,7 @@ public class CircuitExtractor {
      * {@code mag(v(out)/v(in))} is correctly detected as unitless.
      */
     private static String detectPlotUnit(String expr) {
-        String s = expr.toLowerCase().replaceAll("\\s+", "");
+        String s = expr.toLowerCase(java.util.Locale.ROOT).replaceAll("\\s+", "");
         if (s.startsWith("db(")) return "dB";
         if (s.startsWith("ph(") || s.startsWith("cph(")) return "rad";
         s = stripScalarWrapper(s);

@@ -56,15 +56,15 @@ public class TransformerUpdatePacket {
     public TransformerUpdatePacket(FriendlyByteBuf buf) {
         this.pos             = buf.readBlockPos();
         this.lp              = buf.readDouble();
-        this.lpExpr          = buf.readUtf(64);
+        this.lpExpr = NetText.line(buf.readUtf(64));
         this.ls              = buf.readDouble();
-        this.lsExpr          = buf.readUtf(64);
+        this.lsExpr = NetText.line(buf.readUtf(64));
         this.rp              = buf.readDouble();
-        this.rpExpr          = buf.readUtf(64);
+        this.rpExpr = NetText.line(buf.readUtf(64));
         this.rs              = buf.readDouble();
-        this.rsExpr          = buf.readUtf(64);
+        this.rsExpr = NetText.line(buf.readUtf(64));
         this.k               = buf.readDouble();
-        this.kExpr           = buf.readUtf(64);
+        this.kExpr = NetText.line(buf.readUtf(64));
         this.componentNumber = buf.readVarInt();
     }
 
@@ -92,6 +92,7 @@ public class TransformerUpdatePacket {
         if (player == null) return;
         Level level = player.level();
         if (!level.isLoaded(pos)) return;
+        if (!PacketGuard.mayEdit(player, pos)) return;
 
         BlockState state = level.getBlockState(pos);
         if (!(state.getBlock() instanceof TransformerBlock)) return;

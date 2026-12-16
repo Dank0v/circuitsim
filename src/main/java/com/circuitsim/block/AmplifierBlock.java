@@ -395,8 +395,7 @@ public class AmplifierBlock extends Block implements EntityBlock {
         if (anchor == null) return InteractionResult.PASS;
 
         if (level.isClientSide) {
-            net.minecraft.client.Minecraft.getInstance().setScreen(
-                    new com.circuitsim.screen.AmplifierEditScreen(anchor));
+            com.circuitsim.client.ClientHooks.openAmplifierScreen(anchor);
         }
         return InteractionResult.SUCCESS;
     }

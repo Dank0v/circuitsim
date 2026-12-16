@@ -56,8 +56,8 @@ public class DiscretePmosEditScreen extends Screen {
         }
 
         modelField = makeBox(px + 16, py + Y_MODEL_FIELD, W - 32, savedModel);
-        modelField.setSuggestion(savedModel.isEmpty() ? "e.g. MMBT3906/ON, IRF9540" : "");
-        modelField.setResponder(t -> modelField.setSuggestion(t.isEmpty() ? "e.g. MMBT3906/ON, IRF9540" : ""));
+        modelField.setSuggestion(savedModel.isEmpty() ? "generic PMOS, or e.g. IRF9540" : "");
+        modelField.setResponder(t -> modelField.setSuggestion(t.isEmpty() ? "generic PMOS, or e.g. IRF9540" : ""));
         modelField.setMaxLength(64);
 
         numberField = makeBox(px + 16, py + Y_NUMBER_FIELD, 80,

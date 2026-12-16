@@ -1,0 +1,18 @@
+* Test library: a few .model cards and .subckt macromodels, so the netlist
+* builder's model-kind lookup (native device vs X instance) has both kinds.
+.model Q2N3904 NPN(IS=1E-14 BF=300 VAF=100)
+.model Q2N3906 PNP(IS=1E-14 BF=200 VAF=80)
+.model 1N4148 D(IS=2.52n RS=0.568 N=1.752)
+.model IRF540 VDMOS(Rg=3 Vto=4 Kp=20)
+.subckt LM741 inp inn vcc vee out
+Rin inp inn 2Meg
+Eout out 0 inp inn 1e5
+.ends LM741
+.subckt BAT54 A K
+D1 A K DX
+.model DX D(IS=1e-8)
+.ends BAT54
+.subckt IRF9540 D G S
+M1 D G S S PX
+.model PX VDMOS(pchan Vto=-4 Kp=10)
+.ends IRF9540

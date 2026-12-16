@@ -54,8 +54,7 @@ public class CommandsBlock extends Block implements EntityBlock {
                                   Player player, InteractionHand hand, BlockHitResult hit) {
         if (!level.isClientSide) return InteractionResult.SUCCESS;
 
-        net.minecraft.client.Minecraft.getInstance().setScreen(
-                new com.circuitsim.screen.CommandsEditScreen(pos));
+        com.circuitsim.client.ClientHooks.openCommandsScreen(pos);
 
         return InteractionResult.SUCCESS;
     }

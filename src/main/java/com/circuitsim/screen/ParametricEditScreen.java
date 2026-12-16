@@ -107,18 +107,9 @@ public class ParametricEditScreen extends Screen {
         return true;
     }
 
-    /**
-     * Legacy spec splitter — returns {@code [name, values]} from the old
-     * single-variable {@code "name=values"} label format, empty strings if
-     * not set. Still used for old-save migration here and in the extractor.
-     */
+    /** Legacy {@code "name=values"} splitter; see {@link com.circuitsim.simulation.ParamSpec#parseLegacySpec}. */
     public static String[] parseSpec(String raw) {
-        if (raw == null) return new String[]{"", ""};
-        int idx = raw.indexOf('=');
-        if (idx < 0) return new String[]{"", ""};
-        String name   = raw.substring(0, idx).trim();
-        String values = raw.substring(idx + 1).trim();
-        return new String[]{name, values};
+        return com.circuitsim.simulation.ParamSpec.parseLegacySpec(raw);
     }
 
     @Override

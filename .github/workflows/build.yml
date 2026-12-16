@@ -1,0 +1,196 @@
+# Builds the mod jar with ngspice bundled for every platform.
+#
+# Each ngspice job produces one ngspice-dist/<platform> folder, smoke-tests it
+# on that platform and uploads it. The test job runs the mod's tests on every
+# platform with that platform's ngspice; the mod job, once they pass, puts all
+# the ngspice builds into the jar.
+# ngspice builds are cached by version and build-script hash, so they only
+# rebuild when one of those changes.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NGSPICE_VERSION: '47'
+
+jobs:
+  ngspice-linux:
+    strategy:
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+          - platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        id: cache
+        with:
+          path: ngspice-dist/${{ matrix.platform }}
+          key: ngspice-${{ env.NGSPICE_VERSION }}-${{ matrix.platform }}-${{ hashFiles('ngspice/build-ngspice-unix.sh') }}
+      # Built on AlmaLinux 8 so the binary runs on any distribution with
+      # glibc 2.17 or newer.
+      - name: Build ngspice
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          docker run --rm -e NGSPICE_VERSION -v "$PWD:/src" -w /src almalinux:8 bash -c '
+            set -e
+            dnf -y -q install gcc gcc-c++ make binutils
+            bash ngspice/build-ngspice-unix.sh ${{ matrix.platform }} ngspice-dist/${{ matrix.platform }}'
+          sudo chown -R "$(id -u):$(id -g)" ngspice-dist
+      # Runs on the newer Ubuntu host, outside the build container.
+      - name: Smoke test
+        run: bash ngspice/smoke-test.sh ${{ matrix.platform }} ngspice-dist/${{ matrix.platform }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ngspice-${{ matrix.platform }}
+          path: ngspice-dist/${{ matrix.platform }}
+          if-no-files-found: error
+
+  ngspice-macos:
+    strategy:
+      matrix:
+        include:
+          - platform: macos-aarch64
+            runner: macos-15
+          - platform: macos-x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        id: cache
+        with:
+          path: ngspice-dist/${{ matrix.platform }}
+          key: ngspice-${{ env.NGSPICE_VERSION }}-${{ matrix.platform }}-${{ hashFiles('ngspice/build-ngspice-unix.sh') }}
+      - name: Build ngspice
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: bash ngspice/build-ngspice-unix.sh ${{ matrix.platform }} ngspice-dist/${{ matrix.platform }}
+      - name: Smoke test
+        run: bash ngspice/smoke-test.sh ${{ matrix.platform }} ngspice-dist/${{ matrix.platform }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ngspice-${{ matrix.platform }}
+          path: ngspice-dist/${{ matrix.platform }}
+          if-no-files-found: error
+
+  # The official ngspice Windows build, repackaged and tested on Windows.
+  ngspice-windows:
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        id: cache
+        with:
+          path: ngspice-dist/windows-x86_64
+          key: ngspice-${{ env.NGSPICE_VERSION }}-windows-x86_64-${{ hashFiles('ngspice/fetch-ngspice-windows.sh') }}
+      - name: Fetch ngspice
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: bash ngspice/fetch-ngspice-windows.sh ngspice-dist/windows-x86_64
+      - name: Smoke test
+        run: bash ngspice/smoke-test.sh windows-x86_64 ngspice-dist/windows-x86_64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ngspice-windows-x86_64
+          path: ngspice-dist/windows-x86_64
+          if-no-files-found: error
+
+  # The unit tests, and the simulation tests against this platform's ngspice
+  # build: path handling, line endings and process control differ per OS.
+  test:
+    needs: [ngspice-linux, ngspice-macos, ngspice-windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+          - platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+          - platform: macos-aarch64
+            runner: macos-15
+          - platform: macos-x86_64
+            runner: macos-15-intel
+          - platform: windows-x86_64
+            runner: windows-2025
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: ngspice-${{ matrix.platform }}
+          path: ngspice-dist/${{ matrix.platform }}
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Test
+        run: ./gradlew test
+      # The simulation tests skip themselves where no ngspice is bundled;
+      # here there must be one.
+      - name: Check that the simulation tests ran
+        run: |
+          f=build/test-results/test/TEST-com.circuitsim.simulation.NgSpiceSimulationTest.xml
+          grep -q 'skipped="0"' "$f" || { echo "the ngspice tests were skipped on ${{ matrix.platform }}" >&2; exit 1; }
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: test-results-${{ matrix.platform }}
+          path: |
+            build/reports/tests
+            build/test-results
+            build/golden-actual
+          if-no-files-found: ignore
+
+  mod:
+    needs: [ngspice-linux, ngspice-macos, ngspice-windows, test]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ngspice-*
+          path: artifacts
+      - name: Put the ngspice builds in ngspice-dist
+        run: |
+          mkdir -p ngspice-dist
+          for d in artifacts/ngspice-*; do
+            mv "$d" "ngspice-dist/${d#artifacts/ngspice-}"
+          done
+          ls ngspice-dist
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+      # The test job has run the tests on every platform.
+      - name: Build
+        run: ./gradlew build -x test
+      - name: Check that every platform is in the jar
+        run: |
+          jar=$(ls build/libs/*.jar | head -n1)
+          for p in windows-x86_64 linux-x86_64 linux-aarch64 macos-aarch64 macos-x86_64; do
+            unzip -l "$jar" "ngspice/$p/MANIFEST" > /dev/null || { echo "missing ngspice for $p" >&2; exit 1; }
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: circuitsim-jar
+          path: build/libs/*.jar
+          if-no-files-found: error

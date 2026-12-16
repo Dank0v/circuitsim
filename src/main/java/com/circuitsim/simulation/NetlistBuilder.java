@@ -28,6 +28,204 @@ public class NetlistBuilder {
         }
     }
 
+    /** Which analysis a deck is for. Only the sources are written differently. */
+    private enum Analysis { OP, AC, STB, NOISE, DC, TRAN, SUBCKT }
+
+    /**
+     * Writes the instance line of every component, for one deck. All the
+     * builders share it, so a component added here appears in every analysis.
+     * It owns the per-letter instance numbering (manual numbers claimed first)
+     * and collects what the deck needs after the devices: the default diode
+     * model, the switch models, and whether any source excites an .ac run.
+     */
+    private static final class DeviceEmitter {
+        private final Analysis analysis;
+        private final java.util.Map<Integer, String> aliases;
+        private final IndexAssigner rIdx = new IndexAssigner(), cIdx = new IndexAssigner(),
+                lIdx = new IndexAssigner(), vIdx = new IndexAssigner(),
+                iIdx = new IndexAssigner(), dIdx = new IndexAssigner(),
+                mIdx = new IndexAssigner(), xIdx = new IndexAssigner(),
+                eIdx = new IndexAssigner(), fIdx = new IndexAssigner(),
+                gIdx = new IndexAssigner(), hIdx = new IndexAssigner(),
+                sIdx = new IndexAssigner(), bIdx = new IndexAssigner(),
+                kIdx = new IndexAssigner(), tIdx = new IndexAssigner();
+        final java.util.Map<String, String> swModels = new java.util.LinkedHashMap<>();
+        boolean hasDiode;
+        boolean hasAcSource;
+
+        DeviceEmitter(Analysis analysis, List<CircuitComponent> components,
+                      java.util.Map<Integer, String> aliases) {
+            this.analysis = analysis;
+            this.aliases = aliases;
+            claimManual(components, rIdx, cIdx, lIdx, vIdx, iIdx, dIdx, mIdx, xIdx,
+                    eIdx, fIdx, gIdx, hIdx, sIdx, bIdx, kIdx, tIdx);
+        }
+
+        /** Appends the line of every component that has one in this analysis. */
+        void appendAll(StringBuilder sb, List<CircuitComponent> components) {
+            for (CircuitComponent comp : components) {
+                String line = line(comp);
+                if (line != null) sb.append(line).append('\n');
+            }
+        }
+
+        /** The component's instance line(s), or null when it has none here. */
+        private String line(CircuitComponent comp) {
+            // .STB replaces the loop probe with its own injection sources.
+            if (analysis == Analysis.STB && comp.block instanceof LoopProbeBlock) return null;
+            String line;
+            if (comp.subcircuitNodes != null) {
+                line = formatSubcircuit(xIdx.assign(comp.componentNumber), comp, aliases);
+            } else if (comp.block instanceof IcResistorBlock) {
+                line = formatIcResistor(rIdx.assign(comp.componentNumber), comp, aliases);
+            } else if (comp.block instanceof IcCapacitorBlock) {
+                line = formatIcCapacitor(cIdx.assign(comp.componentNumber), comp, aliases);
+            } else if (comp.block instanceof IcNmos4Block) {
+                line = formatIcMosfet(mIdx.assign(comp.componentNumber), comp, false, aliases);
+            } else if (comp.block instanceof IcPmos4Block) {
+                line = formatIcMosfet(mIdx.assign(comp.componentNumber), comp, true, aliases);
+            } else if (comp.block instanceof ResistorBlock) {
+                line = formatResistor(rIdx.assign(comp.componentNumber), comp, aliases);
+            } else if (comp.block instanceof CapacitorBlock) {
+                line = String.format(java.util.Locale.ROOT, "C%d %s %s %s", cIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr));
+            } else if (comp.block instanceof InductorBlock) {
+                line = formatInductor(lIdx.assign(comp.componentNumber), comp, aliases);
+            } else if (comp.block instanceof TransformerBlock) {
+                line = formatTransformer(comp, lIdx, kIdx, aliases);
+            } else if (comp.block instanceof TransmissionLineBlock) {
+                line = formatTransmissionLine(comp, tIdx, aliases);
+            } else if (comp.block instanceof VoltageSourceBlock) {
+                line = voltageSource(comp);
+            } else if (comp.block instanceof VoltageSourceSinBlock) {
+                line = sineSource(comp);
+            } else if (comp.block instanceof VoltageSourcePulseBlock) {
+                line = pulseSource(comp);
+            } else if (comp.block instanceof CurrentSourceBlock) {
+                line = currentSource(comp);
+            } else if (comp.block instanceof DiodeBlock) {
+                // No user model → fall back to the built-in DMOD (.MODEL D)
+                // emitted below. A user-typed model name is assumed to be
+                // provided by an included library (.lib / .INCLUDE).
+                String dmodel = (comp.modelName == null || comp.modelName.isBlank())
+                        ? "DMOD" : comp.modelName.trim();
+                // Vendor/KiCad libs ship some diodes as .subckt macromodels
+                // (package parasitics around the junction) — those become
+                // XD<n> instances; plain .model cards stay native D<n>.
+                line = String.format(java.util.Locale.ROOT, "%s%d %s %s %s",
+                        Boolean.TRUE.equals(comp.modelIsSubckt) ? "XD" : "D",
+                        dIdx.assign(comp.componentNumber),
+                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), dmodel);
+                if ("DMOD".equals(dmodel)) hasDiode = true;
+            } else if (comp.block instanceof BehavioralVoltageSourceBlock) {
+                line = formatBehavioral(bIdx.assign(comp.componentNumber), comp, true, aliases);
+            } else if (comp.block instanceof BehavioralCurrentSourceBlock) {
+                line = formatBehavioral(bIdx.assign(comp.componentNumber), comp, false, aliases);
+            } else if (comp.block instanceof VSwitchBlock) {
+                line = formatSwitch(comp, sIdx, aliases, swModels);
+            } else if (comp.block instanceof LoopProbeBlock) {
+                // A loop probe is a transparent 0 V short in every analysis
+                // except .STB (which builds its own injection deck). The name is
+                // keyed off the block position so it stays unique without a
+                // counter and never collides with the V / VM families.
+                line = String.format(java.util.Locale.ROOT, "VLP%d %s %s DC 0",
+                        Math.abs(comp.pos.hashCode()) % 100000,
+                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases));
+            } else {
+                String controlled = formatControlledSource(comp, eIdx, fIdx, gIdx, hIdx, aliases);
+                if (controlled == null) return null;
+                line = controlled;
+            }
+            return line;
+        }
+
+        /** DC bias, plus the AC magnitude where the analysis is small-signal. */
+        private String voltageSource(CircuitComponent comp) {
+            int n = vIdx.assign(comp.componentNumber);
+            String a = nodeRef(comp.nodeA, aliases), b = nodeRef(comp.nodeB, aliases);
+            String dc = num(comp.value, comp.valueExpr);
+            String ac = num(comp.acValue, comp.acValueExpr);
+            return switch (analysis) {
+                case AC -> {
+                    if (comp.acValue != 0.0) hasAcSource = true;
+                    yield String.format(java.util.Locale.ROOT, "V%d %s %s DC %s AC %s", n, a, b, dc, ac);
+                }
+                case NOISE -> String.format(java.util.Locale.ROOT, "V%d %s %s DC %s AC %s", n, a, b, dc, ac);
+                // AC forced to 0: only the injection excites the loop.
+                case STB -> String.format(java.util.Locale.ROOT, "V%d %s %s DC %s AC 0", n, a, b, dc);
+                // Both DC and (when set) AC, so the chip works in .op and .ac alike.
+                case SUBCKT -> {
+                    String line = String.format(java.util.Locale.ROOT, "V%d %s %s DC %s", n, a, b, dc);
+                    if (comp.acValue != 0 || (comp.acValueExpr != null && !comp.acValueExpr.isBlank())) {
+                        line += " AC " + ac;
+                    }
+                    yield line;
+                }
+                case OP, DC, TRAN -> String.format(java.util.Locale.ROOT, "V%d %s %s DC %s", n, a, b, dc);
+            };
+        }
+
+        /** A sine is its amplitude as the AC magnitude, a DC 0 offset in bias runs. */
+        private String sineSource(CircuitComponent comp) {
+            int n = vIdx.assign(comp.componentNumber);
+            String a = nodeRef(comp.nodeA, aliases), b = nodeRef(comp.nodeB, aliases);
+            return switch (analysis) {
+                case AC -> {
+                    hasAcSource = true;
+                    yield String.format(java.util.Locale.ROOT, "V%d %s %s DC 0 AC %s", n, a, b, num(comp.value, comp.valueExpr));
+                }
+                case NOISE -> String.format(java.util.Locale.ROOT, "V%d %s %s DC 0 AC %s", n, a, b, num(comp.value, comp.valueExpr));
+                case STB -> String.format(java.util.Locale.ROOT, "V%d %s %s DC 0 AC 0", n, a, b);
+                case TRAN, SUBCKT -> {
+                    double freq = (comp.frequency > 0) ? comp.frequency : 1.0;
+                    yield String.format(java.util.Locale.ROOT, "V%d %s %s SIN(0 %s %g)", n, a, b, num(comp.value, comp.valueExpr), freq);
+                }
+                case OP, DC -> String.format(java.util.Locale.ROOT, "V%d %s %s DC 0", n, a, b);
+            };
+        }
+
+        /**
+         * PULSE(V1 V2 TD TR TF PW PER) in time-domain runs (TD fixed at 0,
+         * unlimited repeats); elsewhere V1, the level the bias point sees.
+         * Slots (set in CircuitExtractor): value = V2, frequency = PER,
+         * wParam = V1, lParam = TR, multParam = TF, nfParam = PW.
+         */
+        private String pulseSource(CircuitComponent comp) {
+            int n = vIdx.assign(comp.componentNumber);
+            String a = nodeRef(comp.nodeA, aliases), b = nodeRef(comp.nodeB, aliases);
+            return switch (analysis) {
+                case AC, STB, NOISE -> String.format(java.util.Locale.ROOT, "V%d %s %s DC %g AC 0", n, a, b, comp.wParam);
+                case TRAN, SUBCKT -> {
+                    double tr  = comp.lParam    > 0 ? comp.lParam    : 1e-9;
+                    double tf  = comp.multParam > 0 ? comp.multParam : 1e-9;
+                    double pw  = comp.nfParam   > 0 ? comp.nfParam   : 1e-6;
+                    double per = comp.frequency > 0 ? comp.frequency : 2e-6;
+                    yield String.format(java.util.Locale.ROOT, "V%d %s %s PULSE(%g %s 0 %g %g %g %g)",
+                            n, a, b, comp.wParam, num(comp.value, comp.valueExpr), tr, tf, pw, per);
+                }
+                case OP, DC -> String.format(java.util.Locale.ROOT, "V%d %s %s DC %g", n, a, b, comp.wParam);
+            };
+        }
+
+        /** DC current; in .ac a source set to "AC" is the excitation instead. */
+        private String currentSource(CircuitComponent comp) {
+            int n = iIdx.assign(comp.componentNumber);
+            String a = nodeRef(comp.nodeA, aliases), b = nodeRef(comp.nodeB, aliases);
+            String value = num(comp.value, comp.valueExpr);
+            return switch (analysis) {
+                case AC -> {
+                    if ("AC".equalsIgnoreCase(comp.sourceType)) {
+                        hasAcSource = true;
+                        yield String.format(java.util.Locale.ROOT, "I%d %s %s DC 0 AC %s", n, a, b, value);
+                    }
+                    yield String.format(java.util.Locale.ROOT, "I%d %s %s DC %s AC 0", n, a, b, value);
+                }
+                case STB -> String.format(java.util.Locale.ROOT, "I%d %s %s DC %s AC 0", n, a, b, value);
+                case OP, NOISE, DC, TRAN, SUBCKT -> String.format(java.util.Locale.ROOT, "I%d %s %s DC %s", n, a, b, value);
+            };
+        }
+    }
+
+
     private static int rIndexFamily(CircuitComponent c) {
         // returns 0 for none, 1=R, 2=C, 3=L, 4=V, 5=I, 6=D, 7=M, 8=X (subcircuits)
         // 9=E (VCVS), 10=F (CCCS), 11=G (VCCS), 12=H (CCVS), 13=S (switch),
@@ -138,7 +336,7 @@ public class NetlistBuilder {
         appendWinding(sb, lb, comp.nodeC, comp.nodeD, num(comp.lParam, comp.lExpr),
                 rs, comp.nfExpr, "xfs" + kn, "RKS" + kn, aliases);
         sb.append('\n');
-        sb.append(String.format("K%d L%d L%d %s", kn, la, lb, num(k, comp.valueExpr)));
+        sb.append(String.format(java.util.Locale.ROOT, "K%d L%d L%d %s", kn, la, lb, num(k, comp.valueExpr)));
         return sb.toString();
     }
 
@@ -153,11 +351,11 @@ public class NetlistBuilder {
                                       java.util.Map<Integer, String> aliases) {
         boolean hasRser = rser > 0 || (rserExpr != null && !rserExpr.isEmpty());
         if (!hasRser) {
-            sb.append(String.format("L%d %s %s %s",
+            sb.append(String.format(java.util.Locale.ROOT, "L%d %s %s %s",
                     idx, nodeRef(nodeP, aliases), nodeRef(nodeN, aliases), lValue));
             return;
         }
-        sb.append(String.format("L%d %s %s %s\n%s %s %s %s",
+        sb.append(String.format(java.util.Locale.ROOT, "L%d %s %s %s\n%s %s %s %s",
                 idx, nodeRef(nodeP, aliases), midNode, lValue,
                 rName, midNode, nodeRef(nodeN, aliases), num(rser, rserExpr)));
     }
@@ -190,7 +388,7 @@ public class NetlistBuilder {
     private static String formatTransmissionLine(CircuitComponent comp, IndexAssigner tIdx,
                                                  java.util.Map<Integer, String> aliases) {
         int n = tIdx.assign(comp.componentNumber);
-        String pins = String.format("%s %s %s %s",
+        String pins = String.format(java.util.Locale.ROOT, "%s %s %s %s",
                 nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
                 nodeRef(comp.nodeC, aliases), nodeRef(comp.nodeD, aliases));
 
@@ -198,7 +396,7 @@ public class NetlistBuilder {
             boolean lenSet = comp.nfParam > 0
                     || (comp.nfExpr != null && !comp.nfExpr.isEmpty());
             String len = lenSet ? num(comp.nfParam, comp.nfExpr) : "1";
-            return String.format("O%d %s LTRAMOD%d\n.model LTRAMOD%d LTRA(R=%s L=%s G=%s C=%s LEN=%s)",
+            return String.format(java.util.Locale.ROOT, "O%d %s LTRAMOD%d\n.model LTRAMOD%d LTRA(R=%s L=%s G=%s C=%s LEN=%s)",
                     n, pins, n, n,
                     num(comp.value, comp.valueExpr), num(comp.wParam, comp.wExpr),
                     num(comp.lParam, comp.lExpr), num(comp.multParam, comp.multExpr),
@@ -221,7 +419,7 @@ public class NetlistBuilder {
         } else {
             lengthSpec = "TD=10NS";
         }
-        return String.format("T%d %s Z0=%s %s", n, pins, z0, lengthSpec);
+        return String.format(java.util.Locale.ROOT, "T%d %s Z0=%s %s", n, pins, z0, lengthSpec);
     }
 
     /**
@@ -268,7 +466,7 @@ public class NetlistBuilder {
         String init = comp.modelName;
         String initSuffix = ("on".equalsIgnoreCase(init) || "off".equalsIgnoreCase(init))
                 ? " " + init.toLowerCase(java.util.Locale.ROOT) : "";
-        return String.format("S%d %s %s %s %s %s%s",
+        return String.format(java.util.Locale.ROOT, "S%d %s %s %s %s %s%s",
                 sIdx.assign(comp.componentNumber),
                 nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
                 nodeRef(comp.nodeC, aliases), nodeRef(comp.nodeD, aliases),
@@ -306,7 +504,7 @@ public class NetlistBuilder {
     private static String formatResistor(int idx, CircuitComponent comp,
                                          java.util.Map<Integer, String> aliases) {
         String noisy = "noiseless".equals(comp.modelName) ? " noisy=0" : "";
-        return String.format("R%d %s %s %s%s", idx,
+        return String.format(java.util.Locale.ROOT, "R%d %s %s %s%s", idx,
                 nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
                 num(comp.value, comp.valueExpr), noisy);
     }
@@ -326,14 +524,14 @@ public class NetlistBuilder {
                                                   IndexAssigner gIdx, IndexAssigner hIdx,
                                                   java.util.Map<Integer, String> aliases) {
         if (comp.block instanceof VcvsBlock) {
-            return String.format("E%d %s %s %s %s %s",
+            return String.format(java.util.Locale.ROOT, "E%d %s %s %s %s %s",
                     eIdx.assign(comp.componentNumber),
                     nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
                     nodeRef(comp.nodeC, aliases), nodeRef(comp.nodeD, aliases),
                     num(comp.value, comp.valueExpr));
         }
         if (comp.block instanceof VccsBlock) {
-            return String.format("G%d %s %s %s %s %s",
+            return String.format(java.util.Locale.ROOT, "G%d %s %s %s %s %s",
                     gIdx.assign(comp.componentNumber),
                     nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
                     nodeRef(comp.nodeC, aliases), nodeRef(comp.nodeD, aliases),
@@ -342,7 +540,7 @@ public class NetlistBuilder {
         if (comp.block instanceof CcvsBlock) {
             String vnam = (comp.modelName == null || comp.modelName.isBlank())
                     ? "VUNDEFINED" : comp.modelName.trim();
-            return String.format("H%d %s %s %s %s",
+            return String.format(java.util.Locale.ROOT, "H%d %s %s %s %s",
                     hIdx.assign(comp.componentNumber),
                     nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
                     vnam, num(comp.value, comp.valueExpr));
@@ -350,7 +548,7 @@ public class NetlistBuilder {
         if (comp.block instanceof CccsBlock) {
             String vnam = (comp.modelName == null || comp.modelName.isBlank())
                     ? "VUNDEFINED" : comp.modelName.trim();
-            return String.format("F%d %s %s %s %s",
+            return String.format(java.util.Locale.ROOT, "F%d %s %s %s %s",
                     fIdx.assign(comp.componentNumber),
                     nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
                     vnam, num(comp.value, comp.valueExpr));
@@ -375,7 +573,7 @@ public class NetlistBuilder {
                                            java.util.Map<Integer, String> aliases) {
         String expr = (comp.modelName == null || comp.modelName.isBlank())
                 ? "0" : comp.modelName.trim();
-        return String.format("B%d %s %s %s=%s", idx,
+        return String.format(java.util.Locale.ROOT, "B%d %s %s %s=%s", idx,
                 nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
                 isVoltage ? "V" : "I", expr);
     }
@@ -398,20 +596,20 @@ public class NetlistBuilder {
         //  - Discrete MOSFETs default to X<n> D G S subckt instances; when
         //    the name resolves to a .model card (KiCad/LTspice VDMOS) they
         //    become native M<n> devices — same node order.
+        // A blank model name means the built-in generic model (BuiltinModels):
+        // .model cards for the transistors, a subckt for the amplifier.
         boolean isBjt = comp.block instanceof DiscreteNpnBlock
                 || comp.block instanceof DiscretePnpBlock;
         boolean isFet = comp.block instanceof DiscreteNmosBlock
                 || comp.block instanceof DiscretePmosBlock;
+        Boolean kind = BuiltinModels.effectiveModelKind(comp);
         String prefix;
-        if (isBjt)      prefix = Boolean.TRUE.equals(comp.modelIsSubckt)  ? "XQ" : "Q";
-        else if (isFet) prefix = Boolean.FALSE.equals(comp.modelIsSubckt) ? "M"  : "X";
+        if (isBjt)      prefix = Boolean.TRUE.equals(kind)  ? "XQ" : "Q";
+        else if (isFet) prefix = Boolean.FALSE.equals(kind) ? "M"  : "X";
         else            prefix = "X";
         sb.append(prefix).append(idx);
         for (int n : comp.subcircuitNodes) sb.append(' ').append(nodeRef(n, aliases));
-        String model = comp.modelName == null || comp.modelName.isBlank()
-                ? "UNDEFINED_MODEL"
-                : comp.modelName;
-        sb.append(' ').append(model);
+        sb.append(' ').append(BuiltinModels.modelNameFor(comp));
         return sb.toString();
     }
 
@@ -444,105 +642,12 @@ public class NetlistBuilder {
 
         java.util.Map<Integer, String> aliases = aliasesFromProbes(probes);
 
-        IndexAssigner rIdx = new IndexAssigner(), cIdx = new IndexAssigner(),
-                      lIdx = new IndexAssigner(), vIdx = new IndexAssigner(),
-                      iIdx = new IndexAssigner(), dIdx = new IndexAssigner(),
-                      mIdx = new IndexAssigner(), xIdx = new IndexAssigner(),
-                      eIdx = new IndexAssigner(), fIdx = new IndexAssigner(),
-                      gIdx = new IndexAssigner(), hIdx = new IndexAssigner(),
-                      sIdx = new IndexAssigner(), bIdx = new IndexAssigner(),
-                      kIdx = new IndexAssigner(), tIdx = new IndexAssigner();
-        claimManual(components, rIdx, cIdx, lIdx, vIdx, iIdx, dIdx, mIdx, xIdx,
-                eIdx, fIdx, gIdx, hIdx, sIdx, bIdx, kIdx, tIdx);
-        java.util.Map<String, String> swModels = new java.util.LinkedHashMap<>();
-        boolean hasDiode = false;
-
-        for (CircuitComponent comp : components) {
-            String line;
-            if (comp.subcircuitNodes != null) {
-                line = formatSubcircuit(xIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof IcResistorBlock) {
-                line = formatIcResistor(rIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof IcCapacitorBlock) {
-                line = formatIcCapacitor(cIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof IcNmos4Block) {
-                line = formatIcMosfet(mIdx.assign(comp.componentNumber), comp, false, aliases);
-            } else if (comp.block instanceof IcPmos4Block) {
-                line = formatIcMosfet(mIdx.assign(comp.componentNumber), comp, true, aliases);
-            } else if (comp.block instanceof ResistorBlock) {
-                line = formatResistor(rIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof CapacitorBlock) {
-                line = String.format("C%d %s %s %s", cIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr));
-            } else if (comp.block instanceof InductorBlock) {
-                line = formatInductor(lIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof TransformerBlock) {
-                line = formatTransformer(comp, lIdx, kIdx, aliases);
-            } else if (comp.block instanceof TransmissionLineBlock) {
-                line = formatTransmissionLine(comp, tIdx, aliases);
-            } else if (comp.block instanceof VoltageSourceBlock) {
-                // Carry both DC bias and (when set) AC magnitude so the subckt
-                // is usable in .op AND .ac without re-extraction.
-                StringBuilder v = new StringBuilder();
-                v.append(String.format("V%d %s %s DC %s",
-                        vIdx.assign(comp.componentNumber),
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
-                        num(comp.value, comp.valueExpr)));
-                if (comp.acValue != 0 || (comp.acValueExpr != null && !comp.acValueExpr.isBlank())) {
-                    v.append(" AC ").append(num(comp.acValue, comp.acValueExpr));
-                }
-                line = v.toString();
-            } else if (comp.block instanceof VoltageSourceSinBlock) {
-                double freq = (comp.frequency > 0) ? comp.frequency : 1.0;
-                line = String.format("V%d %s %s SIN(0 %s %g)",
-                        vIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr), freq);
-            } else if (comp.block instanceof VoltageSourcePulseBlock) {
-                double v1  = comp.wParam;
-                double tr  = comp.lParam    > 0 ? comp.lParam    : 1e-9;
-                double tf  = comp.multParam > 0 ? comp.multParam : 1e-9;
-                double pw  = comp.nfParam   > 0 ? comp.nfParam   : 1e-6;
-                double per = comp.frequency > 0 ? comp.frequency : 2e-6;
-                line = String.format("V%d %s %s PULSE(%g %s 0 %g %g %g %g)",
-                        vIdx.assign(comp.componentNumber),
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
-                        v1, num(comp.value, comp.valueExpr), tr, tf, pw, per);
-            } else if (comp.block instanceof CurrentSourceBlock) {
-                line = String.format("I%d %s %s DC %s", iIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr));
-            } else if (comp.block instanceof DiodeBlock) {
-                String dmodel = (comp.modelName == null || comp.modelName.isBlank())
-                        ? "DMOD" : comp.modelName.trim();
-                // Vendor/KiCad libs ship some diodes as .subckt macromodels
-                // (package parasitics around the junction) — those become
-                // XD<n> instances; plain .model cards stay native D<n>.
-                line = String.format("%s%d %s %s %s",
-                        Boolean.TRUE.equals(comp.modelIsSubckt) ? "XD" : "D",
-                        dIdx.assign(comp.componentNumber),
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), dmodel);
-                if ("DMOD".equals(dmodel)) hasDiode = true;
-            } else if (comp.block instanceof BehavioralVoltageSourceBlock) {
-                line = formatBehavioral(bIdx.assign(comp.componentNumber), comp, true, aliases);
-            } else if (comp.block instanceof BehavioralCurrentSourceBlock) {
-                line = formatBehavioral(bIdx.assign(comp.componentNumber), comp, false, aliases);
-            } else if (comp.block instanceof VSwitchBlock) {
-                line = formatSwitch(comp, sIdx, aliases, swModels);
-            } else if (comp.block instanceof LoopProbeBlock) {
-                // A loop probe is a transparent 0 V short in every analysis
-                // except .STB (which builds its own injection deck). The name is
-                // keyed off the block position so it stays unique without a
-                // counter and never collides with the V / VM families.
-                line = String.format("VLP%d %s %s DC 0",
-                        Math.abs(comp.pos.hashCode()) % 100000,
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases));
-            } else {
-                String controlled = formatControlledSource(comp, eIdx, fIdx, gIdx, hIdx, aliases);
-                if (controlled == null) continue;
-                line = controlled;
-            }
-            sb.append(line).append('\n');
-        }
+        DeviceEmitter devices = new DeviceEmitter(Analysis.SUBCKT, components, aliases);
+        devices.appendAll(sb, components);
 
         // Models local to the subcircuit (legal in ngspice — scoped to the subckt).
-        if (hasDiode) sb.append(".MODEL DMOD D\n");
-        appendSwitchModels(sb, swModels);
+        if (devices.hasDiode) sb.append(".MODEL DMOD D\n");
+        appendSwitchModels(sb, devices.swModels);
 
         sb.append(".ends ").append(name).append('\n');
         return sb.toString();
@@ -596,104 +701,16 @@ public class NetlistBuilder {
 
         java.util.Map<Integer, String> aliases = aliasesFromProbes(probes);
 
-        IndexAssigner rIdx = new IndexAssigner(), cIdx = new IndexAssigner(),
-                      lIdx = new IndexAssigner(), vIdx = new IndexAssigner(),
-                      iIdx = new IndexAssigner(), dIdx = new IndexAssigner(),
-                      mIdx = new IndexAssigner(), xIdx = new IndexAssigner(),
-                      eIdx = new IndexAssigner(), fIdx = new IndexAssigner(),
-                      gIdx = new IndexAssigner(), hIdx = new IndexAssigner(),
-                      sIdx = new IndexAssigner(), bIdx = new IndexAssigner(),
-                      kIdx = new IndexAssigner(), tIdx = new IndexAssigner();
-        claimManual(components, rIdx, cIdx, lIdx, vIdx, iIdx, dIdx, mIdx, xIdx,
-                eIdx, fIdx, gIdx, hIdx, sIdx, bIdx, kIdx, tIdx);
-        java.util.Map<String, String> swModels = new java.util.LinkedHashMap<>();
         int vmCount = 1;
-        boolean hasDiode = false;
-
-        for (CircuitComponent comp : components) {
-            String line;
-            if (comp.subcircuitNodes != null) {
-                line = formatSubcircuit(xIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof IcResistorBlock) {
-                line = formatIcResistor(rIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof IcCapacitorBlock) {
-                line = formatIcCapacitor(cIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof IcNmos4Block) {
-                line = formatIcMosfet(mIdx.assign(comp.componentNumber), comp, false, aliases);
-            } else if (comp.block instanceof IcPmos4Block) {
-                line = formatIcMosfet(mIdx.assign(comp.componentNumber), comp, true, aliases);
-            } else if (comp.block instanceof ResistorBlock) {
-                line = formatResistor(rIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof CapacitorBlock) {
-                line = String.format("C%d %s %s %s", cIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr));
-            } else if (comp.block instanceof InductorBlock) {
-                line = formatInductor(lIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof TransformerBlock) {
-                line = formatTransformer(comp, lIdx, kIdx, aliases);
-            } else if (comp.block instanceof TransmissionLineBlock) {
-                line = formatTransmissionLine(comp, tIdx, aliases);
-            } else if (comp.block instanceof VoltageSourceBlock) {
-                // OP analysis cares only about the DC bias; the AC magnitude is
-                // a small-signal perturbation that is meaningless here.
-                line = String.format("V%d %s %s DC %s",
-                        vIdx.assign(comp.componentNumber),
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
-                        num(comp.value, comp.valueExpr));
-            } else if (comp.block instanceof VoltageSourceSinBlock) {
-                line = String.format("V%d %s %s DC 0", vIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases));
-            } else if (comp.block instanceof VoltageSourcePulseBlock) {
-                // Pulse source's "initial value" V1 is the steady-state DC
-                // ngspice uses during the bias-point calculation. For .op
-                // this is the only meaningful number; the rest of the spec
-                // is irrelevant until .tran.
-                line = String.format("V%d %s %s DC %g",
-                        vIdx.assign(comp.componentNumber),
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
-                        comp.wParam);
-            } else if (comp.block instanceof CurrentSourceBlock) {
-                line = String.format("I%d %s %s DC %s", iIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr));
-            } else if (comp.block instanceof DiodeBlock) {
-                // No user model → fall back to the built-in DMOD (.MODEL D)
-                // emitted below. A user-typed model name is assumed to be
-                // provided by an included library (.lib / .INCLUDE).
-                String dmodel = (comp.modelName == null || comp.modelName.isBlank())
-                        ? "DMOD" : comp.modelName.trim();
-                // Vendor/KiCad libs ship some diodes as .subckt macromodels
-                // (package parasitics around the junction) — those become
-                // XD<n> instances; plain .model cards stay native D<n>.
-                line = String.format("%s%d %s %s %s",
-                        Boolean.TRUE.equals(comp.modelIsSubckt) ? "XD" : "D",
-                        dIdx.assign(comp.componentNumber),
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), dmodel);
-                if ("DMOD".equals(dmodel)) hasDiode = true;
-            } else if (comp.block instanceof BehavioralVoltageSourceBlock) {
-                line = formatBehavioral(bIdx.assign(comp.componentNumber), comp, true, aliases);
-            } else if (comp.block instanceof BehavioralCurrentSourceBlock) {
-                line = formatBehavioral(bIdx.assign(comp.componentNumber), comp, false, aliases);
-            } else if (comp.block instanceof VSwitchBlock) {
-                line = formatSwitch(comp, sIdx, aliases, swModels);
-            } else if (comp.block instanceof LoopProbeBlock) {
-                // A loop probe is a transparent 0 V short in every analysis
-                // except .STB (which builds its own injection deck). The name is
-                // keyed off the block position so it stays unique without a
-                // counter and never collides with the V / VM families.
-                line = String.format("VLP%d %s %s DC 0",
-                        Math.abs(comp.pos.hashCode()) % 100000,
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases));
-            } else {
-                String controlled = formatControlledSource(comp, eIdx, fIdx, gIdx, hIdx, aliases);
-                if (controlled == null) continue;
-                line = controlled;
-            }
-            sb.append(line).append("\n");
-        }
+        DeviceEmitter devices = new DeviceEmitter(Analysis.OP, components, aliases);
+        devices.appendAll(sb, components);
 
         for (CurrentProbeInfo cp : currentProbes) {
-            sb.append(String.format("VM%d %s %s DC 0\n", vmCount++, nodeRef(cp.nodeA, aliases), nodeRef(cp.nodeB, aliases)));
+            sb.append(String.format(java.util.Locale.ROOT, "VM%d %s %s DC 0\n", vmCount++, nodeRef(cp.nodeA, aliases), nodeRef(cp.nodeB, aliases)));
         }
 
-        if (hasDiode) sb.append(".MODEL DMOD D\n");
-        appendSwitchModels(sb, swModels);
+        if (devices.hasDiode) sb.append(".MODEL DMOD D\n");
+        appendSwitchModels(sb, devices.swModels);
 
         sb.append(".op\n");
         sb.append(".control\n");
@@ -707,11 +724,11 @@ public class NetlistBuilder {
 
         for (ProbeInfo probe : probes) {
             if (probe.noPlot) continue;   // name-only probe: alias the net, don't print it
-            sb.append(String.format("  print v(%s)\n", probe.netName));
+            sb.append(String.format(java.util.Locale.ROOT, "  print v(%s)\n", probe.netName));
         }
         int vmIdx = 1;
         for (CurrentProbeInfo cp : currentProbes) {
-            sb.append(String.format("  print i(VM%d)\n", vmIdx++));
+            sb.append(String.format(java.util.Locale.ROOT, "  print i(VM%d)\n", vmIdx++));
         }
         if (userPlots != null) {
             for (UserPlot p : userPlots) {
@@ -807,8 +824,9 @@ public class NetlistBuilder {
         // Discrete FET / BJT / diode letters follow the resolved model kind,
         // mirroring formatSubcircuit / the diode emission branches exactly —
         // a mismatch here silently breaks the K-menu OP annotation.
-        boolean subK = Boolean.TRUE.equals(comp.modelIsSubckt);
-        boolean modK = Boolean.FALSE.equals(comp.modelIsSubckt);
+        Boolean kind = BuiltinModels.effectiveModelKind(comp);
+        boolean subK = Boolean.TRUE.equals(kind);
+        boolean modK = Boolean.FALSE.equals(kind);
         if (b instanceof DiodeBlock)         return subK
                 ? new DeviceRef(comp.pos, "XD" + idx, 'd', true,  "diode",        "Diode")
                 : new DeviceRef(comp.pos, "D"  + idx, 'd', false, "diode",        "Diode");
@@ -895,7 +913,7 @@ public class NetlistBuilder {
      */
     public static DeviceRef matchShowDevice(String showName, List<DeviceRef> refs) {
         if (showName == null || showName.isEmpty()) return null;
-        String name = showName.toLowerCase();
+        String name = showName.toLowerCase(java.util.Locale.ROOT);
         int dot = name.indexOf('.');
         if (dot >= 0) {
             // Hierarchical name like "m.x1.m1": the leading letter is the device
@@ -911,12 +929,12 @@ public class NetlistBuilder {
             String inst = dot2 >= 0 ? rest.substring(0, dot2) : rest;
             for (DeviceRef r : refs) {
                 if (r.subckt() && r.showClass() == cls
-                        && r.spiceName().toLowerCase().equals(inst)) return r;
+                        && r.spiceName().toLowerCase(java.util.Locale.ROOT).equals(inst)) return r;
             }
             return null;
         }
         for (DeviceRef r : refs) {
-            if (!r.subckt() && r.spiceName().toLowerCase().equals(name)) return r;
+            if (!r.subckt() && r.spiceName().toLowerCase(java.util.Locale.ROOT).equals(name)) return r;
         }
         return null;
     }
@@ -980,126 +998,27 @@ public class NetlistBuilder {
 
         java.util.Map<Integer, String> aliases = aliasesFromProbes(probes);
 
-        IndexAssigner rIdx = new IndexAssigner(), cIdx = new IndexAssigner(),
-                      lIdx = new IndexAssigner(), vIdx = new IndexAssigner(),
-                      iIdx = new IndexAssigner(), dIdx = new IndexAssigner(),
-                      mIdx = new IndexAssigner(), xIdx = new IndexAssigner(),
-                      eIdx = new IndexAssigner(), fIdx = new IndexAssigner(),
-                      gIdx = new IndexAssigner(), hIdx = new IndexAssigner(),
-                      sIdx = new IndexAssigner(), bIdx = new IndexAssigner(),
-                      kIdx = new IndexAssigner(), tIdx = new IndexAssigner();
-        claimManual(components, rIdx, cIdx, lIdx, vIdx, iIdx, dIdx, mIdx, xIdx,
-                eIdx, fIdx, gIdx, hIdx, sIdx, bIdx, kIdx, tIdx);
-        java.util.Map<String, String> swModels = new java.util.LinkedHashMap<>();
         int vmCount = 1;
-        boolean hasDiode    = false;
-        boolean hasAcSource = false;
+        DeviceEmitter devices = new DeviceEmitter(Analysis.AC, components, aliases);
+        devices.appendAll(sb, components);
 
-        for (CircuitComponent comp : components) {
-            String line;
-            if (comp.subcircuitNodes != null) {
-                line = formatSubcircuit(xIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof IcResistorBlock) {
-                line = formatIcResistor(rIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof IcCapacitorBlock) {
-                line = formatIcCapacitor(cIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof IcNmos4Block) {
-                line = formatIcMosfet(mIdx.assign(comp.componentNumber), comp, false, aliases);
-            } else if (comp.block instanceof IcPmos4Block) {
-                line = formatIcMosfet(mIdx.assign(comp.componentNumber), comp, true, aliases);
-            } else if (comp.block instanceof ResistorBlock) {
-                line = formatResistor(rIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof CapacitorBlock) {
-                line = String.format("C%d %s %s %s", cIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr));
-            } else if (comp.block instanceof InductorBlock) {
-                line = formatInductor(lIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof TransformerBlock) {
-                line = formatTransformer(comp, lIdx, kIdx, aliases);
-            } else if (comp.block instanceof TransmissionLineBlock) {
-                line = formatTransmissionLine(comp, tIdx, aliases);
-            } else if (comp.block instanceof VoltageSourceBlock) {
-                // Both halves are independent: DC sets the bias point that the
-                // small-signal solver linearises around, AC is the perturbation.
-                line = String.format("V%d %s %s DC %s AC %s",
-                        vIdx.assign(comp.componentNumber),
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
-                        num(comp.value, comp.valueExpr), num(comp.acValue, comp.acValueExpr));
-                if (comp.acValue != 0.0) hasAcSource = true;
-            } else if (comp.block instanceof VoltageSourceSinBlock) {
-                line = String.format("V%d %s %s DC 0 AC %s",
-                        vIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr));
-                hasAcSource = true;
-            } else if (comp.block instanceof VoltageSourcePulseBlock) {
-                // A pulse train has no defined small-signal AC component; we
-                // hold the source at V1 (the .op operating point) with AC=0
-                // so the bias is correct and the source doesn't perturb the
-                // small-signal response.
-                line = String.format("V%d %s %s DC %g AC 0",
-                        vIdx.assign(comp.componentNumber),
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
-                        comp.wParam);
-            } else if (comp.block instanceof CurrentSourceBlock) {
-                if ("AC".equalsIgnoreCase(comp.sourceType)) {
-                    line = String.format("I%d %s %s DC 0 AC %s",
-                            iIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr));
-                    hasAcSource = true;
-                } else {
-                    line = String.format("I%d %s %s DC %s AC 0",
-                            iIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr));
-                }
-            } else if (comp.block instanceof DiodeBlock) {
-                // No user model → fall back to the built-in DMOD (.MODEL D)
-                // emitted below. A user-typed model name is assumed to be
-                // provided by an included library (.lib / .INCLUDE).
-                String dmodel = (comp.modelName == null || comp.modelName.isBlank())
-                        ? "DMOD" : comp.modelName.trim();
-                // Vendor/KiCad libs ship some diodes as .subckt macromodels
-                // (package parasitics around the junction) — those become
-                // XD<n> instances; plain .model cards stay native D<n>.
-                line = String.format("%s%d %s %s %s",
-                        Boolean.TRUE.equals(comp.modelIsSubckt) ? "XD" : "D",
-                        dIdx.assign(comp.componentNumber),
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), dmodel);
-                if ("DMOD".equals(dmodel)) hasDiode = true;
-            } else if (comp.block instanceof BehavioralVoltageSourceBlock) {
-                line = formatBehavioral(bIdx.assign(comp.componentNumber), comp, true, aliases);
-            } else if (comp.block instanceof BehavioralCurrentSourceBlock) {
-                line = formatBehavioral(bIdx.assign(comp.componentNumber), comp, false, aliases);
-            } else if (comp.block instanceof VSwitchBlock) {
-                line = formatSwitch(comp, sIdx, aliases, swModels);
-            } else if (comp.block instanceof LoopProbeBlock) {
-                // A loop probe is a transparent 0 V short in every analysis
-                // except .STB (which builds its own injection deck). The name is
-                // keyed off the block position so it stays unique without a
-                // counter and never collides with the V / VM families.
-                line = String.format("VLP%d %s %s DC 0",
-                        Math.abs(comp.pos.hashCode()) % 100000,
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases));
-            } else {
-                String controlled = formatControlledSource(comp, eIdx, fIdx, gIdx, hIdx, aliases);
-                if (controlled == null) continue;
-                line = controlled;
-            }
-            sb.append(line).append("\n");
-        }
-
-        if (!hasAcSource && !components.isEmpty()) {
+        if (!devices.hasAcSource && !components.isEmpty()) {
             for (CircuitComponent comp : components) {
                 if (comp.nodeA != 0) {
-                    sb.append(String.format("VACDEF %s 0 DC 0 AC 1\n", nodeRef(comp.nodeA, aliases)));
+                    sb.append(String.format(java.util.Locale.ROOT, "VACDEF %s 0 DC 0 AC 1\n", nodeRef(comp.nodeA, aliases)));
                     break;
                 }
             }
         }
 
         for (CurrentProbeInfo cp : currentProbes) {
-            sb.append(String.format("VM%d %s %s DC 0\n", vmCount++, nodeRef(cp.nodeA, aliases), nodeRef(cp.nodeB, aliases)));
+            sb.append(String.format(java.util.Locale.ROOT, "VM%d %s %s DC 0\n", vmCount++, nodeRef(cp.nodeA, aliases), nodeRef(cp.nodeB, aliases)));
         }
 
-        if (hasDiode) sb.append(".MODEL DMOD D\n");
-        appendSwitchModels(sb, swModels);
+        if (devices.hasDiode) sb.append(".MODEL DMOD D\n");
+        appendSwitchModels(sb, devices.swModels);
 
-        sb.append(String.format(".ac dec %d %g %g\n", ptsPerDec, fStart, fStop));
+        sb.append(String.format(java.util.Locale.ROOT, ".ac dec %d %g %g\n", ptsPerDec, fStart, fStop));
 
         sb.append(".control\n");
 
@@ -1115,11 +1034,11 @@ public class NetlistBuilder {
             StringBuilder printLine = new StringBuilder("  print");
             for (ProbeInfo probe : probes) {
                 if (probe.noPlot) continue;   // name-only probe: alias the net, don't print it
-                printLine.append(String.format(" v(%s)", probe.netName));
+                printLine.append(String.format(java.util.Locale.ROOT, " v(%s)", probe.netName));
             }
             int vmIdx2 = 1;
             for (int k = 0; k < currentProbes.size(); k++) {
-                printLine.append(String.format(" i(VM%d)", vmIdx2++));
+                printLine.append(String.format(java.util.Locale.ROOT, " i(VM%d)", vmIdx2++));
             }
             if (hasUserPlots) {
                 for (UserPlot p : userPlots) {
@@ -1182,95 +1101,19 @@ public class NetlistBuilder {
 
         java.util.Map<Integer, String> aliases = aliasesFromProbes(probes);
 
-        IndexAssigner rIdx = new IndexAssigner(), cIdx = new IndexAssigner(),
-                      lIdx = new IndexAssigner(), vIdx = new IndexAssigner(),
-                      iIdx = new IndexAssigner(), dIdx = new IndexAssigner(),
-                      mIdx = new IndexAssigner(), xIdx = new IndexAssigner(),
-                      eIdx = new IndexAssigner(), fIdx = new IndexAssigner(),
-                      gIdx = new IndexAssigner(), hIdx = new IndexAssigner(),
-                      sIdx = new IndexAssigner(), bIdx = new IndexAssigner(),
-                      kIdx = new IndexAssigner(), tIdx = new IndexAssigner();
-        claimManual(components, rIdx, cIdx, lIdx, vIdx, iIdx, dIdx, mIdx, xIdx,
-                eIdx, fIdx, gIdx, hIdx, sIdx, bIdx, kIdx, tIdx);
-        java.util.Map<String, String> swModels = new java.util.LinkedHashMap<>();
-        boolean hasDiode = false;
-
-        for (CircuitComponent comp : components) {
-            // The loop probe's slot is taken over by the injection triple below.
-            if (comp.block instanceof LoopProbeBlock) continue;
-            String line;
-            if (comp.subcircuitNodes != null) {
-                line = formatSubcircuit(xIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof IcResistorBlock) {
-                line = formatIcResistor(rIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof IcCapacitorBlock) {
-                line = formatIcCapacitor(cIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof IcNmos4Block) {
-                line = formatIcMosfet(mIdx.assign(comp.componentNumber), comp, false, aliases);
-            } else if (comp.block instanceof IcPmos4Block) {
-                line = formatIcMosfet(mIdx.assign(comp.componentNumber), comp, true, aliases);
-            } else if (comp.block instanceof ResistorBlock) {
-                line = formatResistor(rIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof CapacitorBlock) {
-                line = String.format("C%d %s %s %s", cIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr));
-            } else if (comp.block instanceof InductorBlock) {
-                line = formatInductor(lIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof TransformerBlock) {
-                line = formatTransformer(comp, lIdx, kIdx, aliases);
-            } else if (comp.block instanceof TransmissionLineBlock) {
-                line = formatTransmissionLine(comp, tIdx, aliases);
-            } else if (comp.block instanceof VoltageSourceBlock) {
-                // AC forced to 0 — only the injection excites the loop.
-                line = String.format("V%d %s %s DC %s AC 0",
-                        vIdx.assign(comp.componentNumber),
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
-                        num(comp.value, comp.valueExpr));
-            } else if (comp.block instanceof VoltageSourceSinBlock) {
-                line = String.format("V%d %s %s DC 0 AC 0",
-                        vIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases));
-            } else if (comp.block instanceof VoltageSourcePulseBlock) {
-                line = String.format("V%d %s %s DC %g AC 0",
-                        vIdx.assign(comp.componentNumber),
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
-                        comp.wParam);
-            } else if (comp.block instanceof CurrentSourceBlock) {
-                line = String.format("I%d %s %s DC %s AC 0",
-                        iIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr));
-            } else if (comp.block instanceof DiodeBlock) {
-                String dmodel = (comp.modelName == null || comp.modelName.isBlank())
-                        ? "DMOD" : comp.modelName.trim();
-                // Vendor/KiCad libs ship some diodes as .subckt macromodels
-                // (package parasitics around the junction) — those become
-                // XD<n> instances; plain .model cards stay native D<n>.
-                line = String.format("%s%d %s %s %s",
-                        Boolean.TRUE.equals(comp.modelIsSubckt) ? "XD" : "D",
-                        dIdx.assign(comp.componentNumber),
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), dmodel);
-                if ("DMOD".equals(dmodel)) hasDiode = true;
-            } else if (comp.block instanceof BehavioralVoltageSourceBlock) {
-                line = formatBehavioral(bIdx.assign(comp.componentNumber), comp, true, aliases);
-            } else if (comp.block instanceof BehavioralCurrentSourceBlock) {
-                line = formatBehavioral(bIdx.assign(comp.componentNumber), comp, false, aliases);
-            } else if (comp.block instanceof VSwitchBlock) {
-                line = formatSwitch(comp, sIdx, aliases, swModels);
-            } else {
-                String controlled = formatControlledSource(comp, eIdx, fIdx, gIdx, hIdx, aliases);
-                if (controlled == null) continue;
-                line = controlled;
-            }
-            sb.append(line).append("\n");
-        }
+        DeviceEmitter devices = new DeviceEmitter(Analysis.STB, components, aliases);
+        devices.appendAll(sb, components);
 
         // Injection triple in place of the loop probe.
         String a = nodeRef(loopA, aliases), b = nodeRef(loopB, aliases);
-        sb.append(String.format("Vinj %s %s DC 0 AC %d\n", a, STB_MID, voltageInjection ? 1 : 0));
-        sb.append(String.format("Vsense %s %s DC 0 AC 0\n", STB_MID, b));
-        sb.append(String.format("Iinj 0 %s DC 0 AC %d\n", STB_MID, voltageInjection ? 0 : 1));
+        sb.append(String.format(java.util.Locale.ROOT, "Vinj %s %s DC 0 AC %d\n", a, STB_MID, voltageInjection ? 1 : 0));
+        sb.append(String.format(java.util.Locale.ROOT, "Vsense %s %s DC 0 AC 0\n", STB_MID, b));
+        sb.append(String.format(java.util.Locale.ROOT, "Iinj 0 %s DC 0 AC %d\n", STB_MID, voltageInjection ? 0 : 1));
 
-        if (hasDiode) sb.append(".MODEL DMOD D\n");
-        appendSwitchModels(sb, swModels);
+        if (devices.hasDiode) sb.append(".MODEL DMOD D\n");
+        appendSwitchModels(sb, devices.swModels);
 
-        sb.append(String.format(".ac dec %d %g %g\n", ptsPerDec, fStart, fStop));
+        sb.append(String.format(java.util.Locale.ROOT, ".ac dec %d %g %g\n", ptsPerDec, fStart, fStop));
         sb.append(".control\n");
         sb.append("  run\n");
         // The return ratio for this injection; printed as real + imag so the
@@ -1279,7 +1122,7 @@ public class NetlistBuilder {
         // Ti → ∞ at a high-impedance feedback node (which makes the Middlebrook
         // combine collapse to the accurate voltage-injection value there).
         if (voltageInjection) {
-            sb.append(String.format("  let tr = -v(%s)/v(%s)\n", a, b));
+            sb.append(String.format(java.util.Locale.ROOT, "  let tr = -v(%s)/v(%s)\n", a, b));
         } else {
             sb.append("  let tr = i(vinj)/i(vsense)\n");
         }
@@ -1325,101 +1168,21 @@ public class NetlistBuilder {
 
         java.util.Map<Integer, String> aliases = aliasesFromProbes(probes);
 
-        IndexAssigner rIdx = new IndexAssigner(), cIdx = new IndexAssigner(),
-                      lIdx = new IndexAssigner(), vIdx = new IndexAssigner(),
-                      iIdx = new IndexAssigner(), dIdx = new IndexAssigner(),
-                      mIdx = new IndexAssigner(), xIdx = new IndexAssigner(),
-                      eIdx = new IndexAssigner(), fIdx = new IndexAssigner(),
-                      gIdx = new IndexAssigner(), hIdx = new IndexAssigner(),
-                      sIdx = new IndexAssigner(), bIdx = new IndexAssigner(),
-                      kIdx = new IndexAssigner(), tIdx = new IndexAssigner();
-        claimManual(components, rIdx, cIdx, lIdx, vIdx, iIdx, dIdx, mIdx, xIdx,
-                eIdx, fIdx, gIdx, hIdx, sIdx, bIdx, kIdx, tIdx);
-        java.util.Map<String, String> swModels = new java.util.LinkedHashMap<>();
         int vmCount = 1;
-        boolean hasDiode = false;
-
-        for (CircuitComponent comp : components) {
-            String line;
-            if (comp.subcircuitNodes != null) {
-                line = formatSubcircuit(xIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof IcResistorBlock) {
-                line = formatIcResistor(rIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof IcCapacitorBlock) {
-                line = formatIcCapacitor(cIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof IcNmos4Block) {
-                line = formatIcMosfet(mIdx.assign(comp.componentNumber), comp, false, aliases);
-            } else if (comp.block instanceof IcPmos4Block) {
-                line = formatIcMosfet(mIdx.assign(comp.componentNumber), comp, true, aliases);
-            } else if (comp.block instanceof ResistorBlock) {
-                line = formatResistor(rIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof CapacitorBlock) {
-                line = String.format("C%d %s %s %s", cIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr));
-            } else if (comp.block instanceof InductorBlock) {
-                line = formatInductor(lIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof TransformerBlock) {
-                line = formatTransformer(comp, lIdx, kIdx, aliases);
-            } else if (comp.block instanceof TransmissionLineBlock) {
-                line = formatTransmissionLine(comp, tIdx, aliases);
-            } else if (comp.block instanceof VoltageSourceBlock) {
-                line = String.format("V%d %s %s DC %s AC %s",
-                        vIdx.assign(comp.componentNumber),
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
-                        num(comp.value, comp.valueExpr), num(comp.acValue, comp.acValueExpr));
-            } else if (comp.block instanceof VoltageSourceSinBlock) {
-                line = String.format("V%d %s %s DC 0 AC %s",
-                        vIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr));
-            } else if (comp.block instanceof VoltageSourcePulseBlock) {
-                line = String.format("V%d %s %s DC %g AC 0",
-                        vIdx.assign(comp.componentNumber),
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
-                        comp.wParam);
-            } else if (comp.block instanceof CurrentSourceBlock) {
-                line = String.format("I%d %s %s DC %s", iIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr));
-            } else if (comp.block instanceof DiodeBlock) {
-                String dmodel = (comp.modelName == null || comp.modelName.isBlank())
-                        ? "DMOD" : comp.modelName.trim();
-                // Vendor/KiCad libs ship some diodes as .subckt macromodels
-                // (package parasitics around the junction) — those become
-                // XD<n> instances; plain .model cards stay native D<n>.
-                line = String.format("%s%d %s %s %s",
-                        Boolean.TRUE.equals(comp.modelIsSubckt) ? "XD" : "D",
-                        dIdx.assign(comp.componentNumber),
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), dmodel);
-                if ("DMOD".equals(dmodel)) hasDiode = true;
-            } else if (comp.block instanceof BehavioralVoltageSourceBlock) {
-                line = formatBehavioral(bIdx.assign(comp.componentNumber), comp, true, aliases);
-            } else if (comp.block instanceof BehavioralCurrentSourceBlock) {
-                line = formatBehavioral(bIdx.assign(comp.componentNumber), comp, false, aliases);
-            } else if (comp.block instanceof VSwitchBlock) {
-                line = formatSwitch(comp, sIdx, aliases, swModels);
-            } else if (comp.block instanceof LoopProbeBlock) {
-                // A loop probe is a transparent 0 V short in every analysis
-                // except .STB (which builds its own injection deck). The name is
-                // keyed off the block position so it stays unique without a
-                // counter and never collides with the V / VM families.
-                line = String.format("VLP%d %s %s DC 0",
-                        Math.abs(comp.pos.hashCode()) % 100000,
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases));
-            } else {
-                String controlled = formatControlledSource(comp, eIdx, fIdx, gIdx, hIdx, aliases);
-                if (controlled == null) continue;
-                line = controlled;
-            }
-            sb.append(line).append("\n");
-        }
+        DeviceEmitter devices = new DeviceEmitter(Analysis.NOISE, components, aliases);
+        devices.appendAll(sb, components);
 
         for (CurrentProbeInfo cp : currentProbes) {
-            sb.append(String.format("VM%d %s %s DC 0\n", vmCount++, nodeRef(cp.nodeA, aliases), nodeRef(cp.nodeB, aliases)));
+            sb.append(String.format(java.util.Locale.ROOT, "VM%d %s %s DC 0\n", vmCount++, nodeRef(cp.nodeA, aliases), nodeRef(cp.nodeB, aliases)));
         }
 
-        if (hasDiode) sb.append(".MODEL DMOD D\n");
-        appendSwitchModels(sb, swModels);
+        if (devices.hasDiode) sb.append(".MODEL DMOD D\n");
+        appendSwitchModels(sb, devices.swModels);
 
         String outSpec = (refNode == null || refNode.isBlank())
                 ? "v(" + outNode + ")"
                 : "v(" + outNode + "," + refNode + ")";
-        sb.append(String.format(".noise %s %s %s %d %g %g",
+        sb.append(String.format(java.util.Locale.ROOT, ".noise %s %s %s %d %g %g",
                 outSpec, srcName, sweepType, pts, fStart, fStop));
         if (ptsPerSummary > 0) sb.append(' ').append(ptsPerSummary);
         sb.append('\n');
@@ -1462,103 +1225,22 @@ public class NetlistBuilder {
 
         java.util.Map<Integer, String> aliases = aliasesFromProbes(probes);
 
-        IndexAssigner rIdx = new IndexAssigner(), cIdx = new IndexAssigner(),
-                      lIdx = new IndexAssigner(), vIdx = new IndexAssigner(),
-                      iIdx = new IndexAssigner(), dIdx = new IndexAssigner(),
-                      mIdx = new IndexAssigner(), xIdx = new IndexAssigner(),
-                      eIdx = new IndexAssigner(), fIdx = new IndexAssigner(),
-                      gIdx = new IndexAssigner(), hIdx = new IndexAssigner(),
-                      sIdx = new IndexAssigner(), bIdx = new IndexAssigner(),
-                      kIdx = new IndexAssigner(), tIdx = new IndexAssigner();
-        claimManual(components, rIdx, cIdx, lIdx, vIdx, iIdx, dIdx, mIdx, xIdx,
-                eIdx, fIdx, gIdx, hIdx, sIdx, bIdx, kIdx, tIdx);
-        java.util.Map<String, String> swModels = new java.util.LinkedHashMap<>();
         int vmCount = 1;
-        boolean hasDiode = false;
-
-        for (CircuitComponent comp : components) {
-            String line;
-            if (comp.subcircuitNodes != null) {
-                line = formatSubcircuit(xIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof IcResistorBlock) {
-                line = formatIcResistor(rIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof IcCapacitorBlock) {
-                line = formatIcCapacitor(cIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof IcNmos4Block) {
-                line = formatIcMosfet(mIdx.assign(comp.componentNumber), comp, false, aliases);
-            } else if (comp.block instanceof IcPmos4Block) {
-                line = formatIcMosfet(mIdx.assign(comp.componentNumber), comp, true, aliases);
-            } else if (comp.block instanceof ResistorBlock) {
-                line = formatResistor(rIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof CapacitorBlock) {
-                line = String.format("C%d %s %s %s", cIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr));
-            } else if (comp.block instanceof InductorBlock) {
-                line = formatInductor(lIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof TransformerBlock) {
-                line = formatTransformer(comp, lIdx, kIdx, aliases);
-            } else if (comp.block instanceof TransmissionLineBlock) {
-                line = formatTransmissionLine(comp, tIdx, aliases);
-            } else if (comp.block instanceof VoltageSourceBlock) {
-                line = String.format("V%d %s %s DC %s", vIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr));
-            } else if (comp.block instanceof VoltageSourceSinBlock) {
-                // SIN sources reduce to their DC offset for .dc (they're
-                // small-signal AC during .ac and time-varying during .tran).
-                line = String.format("V%d %s %s DC 0", vIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases));
-            } else if (comp.block instanceof VoltageSourcePulseBlock) {
-                line = String.format("V%d %s %s DC %g",
-                        vIdx.assign(comp.componentNumber),
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
-                        comp.wParam);
-            } else if (comp.block instanceof CurrentSourceBlock) {
-                line = String.format("I%d %s %s DC %s", iIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr));
-            } else if (comp.block instanceof DiodeBlock) {
-                // No user model → fall back to the built-in DMOD (.MODEL D)
-                // emitted below. A user-typed model name is assumed to be
-                // provided by an included library (.lib / .INCLUDE).
-                String dmodel = (comp.modelName == null || comp.modelName.isBlank())
-                        ? "DMOD" : comp.modelName.trim();
-                // Vendor/KiCad libs ship some diodes as .subckt macromodels
-                // (package parasitics around the junction) — those become
-                // XD<n> instances; plain .model cards stay native D<n>.
-                line = String.format("%s%d %s %s %s",
-                        Boolean.TRUE.equals(comp.modelIsSubckt) ? "XD" : "D",
-                        dIdx.assign(comp.componentNumber),
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), dmodel);
-                if ("DMOD".equals(dmodel)) hasDiode = true;
-            } else if (comp.block instanceof BehavioralVoltageSourceBlock) {
-                line = formatBehavioral(bIdx.assign(comp.componentNumber), comp, true, aliases);
-            } else if (comp.block instanceof BehavioralCurrentSourceBlock) {
-                line = formatBehavioral(bIdx.assign(comp.componentNumber), comp, false, aliases);
-            } else if (comp.block instanceof VSwitchBlock) {
-                line = formatSwitch(comp, sIdx, aliases, swModels);
-            } else if (comp.block instanceof LoopProbeBlock) {
-                // A loop probe is a transparent 0 V short in every analysis
-                // except .STB (which builds its own injection deck). The name is
-                // keyed off the block position so it stays unique without a
-                // counter and never collides with the V / VM families.
-                line = String.format("VLP%d %s %s DC 0",
-                        Math.abs(comp.pos.hashCode()) % 100000,
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases));
-            } else {
-                String controlled = formatControlledSource(comp, eIdx, fIdx, gIdx, hIdx, aliases);
-                if (controlled == null) continue;
-                line = controlled;
-            }
-            sb.append(line).append("\n");
-        }
+        DeviceEmitter devices = new DeviceEmitter(Analysis.DC, components, aliases);
+        devices.appendAll(sb, components);
 
         for (CurrentProbeInfo cp : currentProbes) {
-            sb.append(String.format("VM%d %s %s DC 0\n", vmCount++, nodeRef(cp.nodeA, aliases), nodeRef(cp.nodeB, aliases)));
+            sb.append(String.format(java.util.Locale.ROOT, "VM%d %s %s DC 0\n", vmCount++, nodeRef(cp.nodeA, aliases), nodeRef(cp.nodeB, aliases)));
         }
 
-        if (hasDiode) sb.append(".MODEL DMOD D\n");
-        appendSwitchModels(sb, swModels);
+        if (devices.hasDiode) sb.append(".MODEL DMOD D\n");
+        appendSwitchModels(sb, devices.swModels);
 
         if (enable2D && src2 != null && !src2.isEmpty()) {
-            sb.append(String.format(".dc %s %g %g %g %s %g %g %g\n",
+            sb.append(String.format(java.util.Locale.ROOT, ".dc %s %g %g %g %s %g %g %g\n",
                     src1, start1, stop1, step1, src2, start2, stop2, step2));
         } else {
-            sb.append(String.format(".dc %s %g %g %g\n", src1, start1, stop1, step1));
+            sb.append(String.format(java.util.Locale.ROOT, ".dc %s %g %g %g\n", src1, start1, stop1, step1));
         }
 
         sb.append(".control\n");
@@ -1573,11 +1255,11 @@ public class NetlistBuilder {
             StringBuilder printLine = new StringBuilder("  print");
             for (ProbeInfo probe : probes) {
                 if (probe.noPlot) continue;   // name-only probe: alias the net, don't print it
-                printLine.append(String.format(" v(%s)", probe.netName));
+                printLine.append(String.format(java.util.Locale.ROOT, " v(%s)", probe.netName));
             }
             int vmIdx2 = 1;
             for (int k = 0; k < currentProbes.size(); k++) {
-                printLine.append(String.format(" i(VM%d)", vmIdx2++));
+                printLine.append(String.format(java.util.Locale.ROOT, " i(VM%d)", vmIdx2++));
             }
             if (hasUserPlots) {
                 for (UserPlot p : userPlots) {
@@ -1641,112 +1323,18 @@ public class NetlistBuilder {
 
         java.util.Map<Integer, String> aliases = aliasesFromProbes(probes);
 
-        IndexAssigner rIdx = new IndexAssigner(), cIdx = new IndexAssigner(),
-                      lIdx = new IndexAssigner(), vIdx = new IndexAssigner(),
-                      iIdx = new IndexAssigner(), dIdx = new IndexAssigner(),
-                      mIdx = new IndexAssigner(), xIdx = new IndexAssigner(),
-                      eIdx = new IndexAssigner(), fIdx = new IndexAssigner(),
-                      gIdx = new IndexAssigner(), hIdx = new IndexAssigner(),
-                      sIdx = new IndexAssigner(), bIdx = new IndexAssigner(),
-                      kIdx = new IndexAssigner(), tIdx = new IndexAssigner();
-        claimManual(components, rIdx, cIdx, lIdx, vIdx, iIdx, dIdx, mIdx, xIdx,
-                eIdx, fIdx, gIdx, hIdx, sIdx, bIdx, kIdx, tIdx);
-        java.util.Map<String, String> swModels = new java.util.LinkedHashMap<>();
         int vmCount = 1;
-        boolean hasDiode = false;
-
-        for (CircuitComponent comp : components) {
-            String line;
-            if (comp.subcircuitNodes != null) {
-                line = formatSubcircuit(xIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof IcResistorBlock) {
-                line = formatIcResistor(rIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof IcCapacitorBlock) {
-                line = formatIcCapacitor(cIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof IcNmos4Block) {
-                line = formatIcMosfet(mIdx.assign(comp.componentNumber), comp, false, aliases);
-            } else if (comp.block instanceof IcPmos4Block) {
-                line = formatIcMosfet(mIdx.assign(comp.componentNumber), comp, true, aliases);
-            } else if (comp.block instanceof ResistorBlock) {
-                line = formatResistor(rIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof CapacitorBlock) {
-                line = String.format("C%d %s %s %s", cIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr));
-            } else if (comp.block instanceof InductorBlock) {
-                line = formatInductor(lIdx.assign(comp.componentNumber), comp, aliases);
-            } else if (comp.block instanceof TransformerBlock) {
-                line = formatTransformer(comp, lIdx, kIdx, aliases);
-            } else if (comp.block instanceof TransmissionLineBlock) {
-                line = formatTransmissionLine(comp, tIdx, aliases);
-            } else if (comp.block instanceof VoltageSourceBlock) {
-                line = String.format("V%d %s %s DC %s", vIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr));
-            } else if (comp.block instanceof VoltageSourceSinBlock) {
-                double freq = (comp.frequency > 0) ? comp.frequency : 1.0;
-                line = String.format("V%d %s %s SIN(0 %s %g)",
-                        vIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr), freq);
-            } else if (comp.block instanceof VoltageSourcePulseBlock) {
-                // PULSE(V1 V2 TD TR TF PW PER) — TD fixed at 0, NP omitted
-                // (unlimited repeats). Slot map (set in CircuitExtractor):
-                //   comp.value  = V2 (pulsed / high voltage)
-                //   comp.frequency = PER (period)
-                //   comp.wParam = V1 (initial / low voltage)
-                //   comp.lParam = TR (rise time)
-                //   comp.multParam = TF (fall time)
-                //   comp.nfParam = PW (pulse width / time-high)
-                double v1  = comp.wParam;
-                double tr  = comp.lParam   > 0 ? comp.lParam   : 1e-9;
-                double tf  = comp.multParam > 0 ? comp.multParam : 1e-9;
-                double pw  = comp.nfParam   > 0 ? comp.nfParam   : 1e-6;
-                double per = comp.frequency > 0 ? comp.frequency : 2e-6;
-                line = String.format("V%d %s %s PULSE(%g %s 0 %g %g %g %g)",
-                        vIdx.assign(comp.componentNumber),
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
-                        v1, num(comp.value, comp.valueExpr), tr, tf, pw, per);
-            } else if (comp.block instanceof CurrentSourceBlock) {
-                line = String.format("I%d %s %s DC %s", iIdx.assign(comp.componentNumber), nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), num(comp.value, comp.valueExpr));
-            } else if (comp.block instanceof DiodeBlock) {
-                // No user model → fall back to the built-in DMOD (.MODEL D)
-                // emitted below. A user-typed model name is assumed to be
-                // provided by an included library (.lib / .INCLUDE).
-                String dmodel = (comp.modelName == null || comp.modelName.isBlank())
-                        ? "DMOD" : comp.modelName.trim();
-                // Vendor/KiCad libs ship some diodes as .subckt macromodels
-                // (package parasitics around the junction) — those become
-                // XD<n> instances; plain .model cards stay native D<n>.
-                line = String.format("%s%d %s %s %s",
-                        Boolean.TRUE.equals(comp.modelIsSubckt) ? "XD" : "D",
-                        dIdx.assign(comp.componentNumber),
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases), dmodel);
-                if ("DMOD".equals(dmodel)) hasDiode = true;
-            } else if (comp.block instanceof BehavioralVoltageSourceBlock) {
-                line = formatBehavioral(bIdx.assign(comp.componentNumber), comp, true, aliases);
-            } else if (comp.block instanceof BehavioralCurrentSourceBlock) {
-                line = formatBehavioral(bIdx.assign(comp.componentNumber), comp, false, aliases);
-            } else if (comp.block instanceof VSwitchBlock) {
-                line = formatSwitch(comp, sIdx, aliases, swModels);
-            } else if (comp.block instanceof LoopProbeBlock) {
-                // A loop probe is a transparent 0 V short in every analysis
-                // except .STB (which builds its own injection deck). The name is
-                // keyed off the block position so it stays unique without a
-                // counter and never collides with the V / VM families.
-                line = String.format("VLP%d %s %s DC 0",
-                        Math.abs(comp.pos.hashCode()) % 100000,
-                        nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases));
-            } else {
-                String controlled = formatControlledSource(comp, eIdx, fIdx, gIdx, hIdx, aliases);
-                if (controlled == null) continue;
-                line = controlled;
-            }
-            sb.append(line).append("\n");
-        }
+        DeviceEmitter devices = new DeviceEmitter(Analysis.TRAN, components, aliases);
+        devices.appendAll(sb, components);
 
         for (CurrentProbeInfo cp : currentProbes) {
-            sb.append(String.format("VM%d %s %s DC 0\n", vmCount++, nodeRef(cp.nodeA, aliases), nodeRef(cp.nodeB, aliases)));
+            sb.append(String.format(java.util.Locale.ROOT, "VM%d %s %s DC 0\n", vmCount++, nodeRef(cp.nodeA, aliases), nodeRef(cp.nodeB, aliases)));
         }
 
-        if (hasDiode) sb.append(".MODEL DMOD D\n");
-        appendSwitchModels(sb, swModels);
+        if (devices.hasDiode) sb.append(".MODEL DMOD D\n");
+        appendSwitchModels(sb, devices.swModels);
 
-        sb.append(String.format(".tran %g %g\n", tstep, tstop));
+        sb.append(String.format(java.util.Locale.ROOT, ".tran %g %g\n", tstep, tstop));
 
         sb.append(".control\n");
 
@@ -1764,11 +1352,11 @@ public class NetlistBuilder {
             java.util.List<String> vecs = new java.util.ArrayList<>();
             for (ProbeInfo probe : probes) {
                 if (probe.noPlot) continue;   // name-only probe: alias the net, don't print it
-                vecs.add(String.format("v(%s)", probe.netName));
+                vecs.add(String.format(java.util.Locale.ROOT, "v(%s)", probe.netName));
             }
             int vmIdx = 1;
             for (int k = 0; k < currentProbes.size(); k++) {
-                vecs.add(String.format("i(VM%d)", vmIdx++));
+                vecs.add(String.format(java.util.Locale.ROOT, "i(VM%d)", vmIdx++));
             }
             if (hasUserPlots) {
                 for (UserPlot p : userPlots) {
@@ -1839,7 +1427,8 @@ public class NetlistBuilder {
         if ("psa".equals(ngBehavior) || "ki".equals(ngBehavior) || "lt".equals(ngBehavior)) {
             if (pdkLibPaths == null || pdkLibPaths.isBlank()) return;
             for (String raw : pdkLibPaths.split("\\r?\\n")) {
-                String line = raw.strip();
+                // A relative path names a file in <game>/circuitsim/libs.
+                String line = LibraryPaths.forDeck(raw);
                 if (line.isEmpty()) continue;
                 // Quote the path so spaces work, but don't double-quote if the
                 // user already typed quotes.
@@ -1859,7 +1448,10 @@ public class NetlistBuilder {
             for (String raw : pdkLibPath.split("\\r?\\n")) {
                 String line = raw.strip();
                 if (line.isEmpty()) continue;
-                sb.append(".lib ").append(line).append("\n");
+                // "path section": a relative path names a file in <game>/circuitsim/libs.
+                String[] pathAndSection = LibraryPaths.splitLibLine(line);
+                sb.append(".lib ").append(LibraryPaths.forDeck(pathAndSection[0]))
+                  .append(pathAndSection[1]).append("\n");
             }
         }
     }
@@ -1899,7 +1491,7 @@ public class NetlistBuilder {
             }
             if (line.isEmpty()) continue;
             try {
-                java.nio.file.Path p = java.nio.file.Paths.get(line);
+                java.nio.file.Path p = LibraryPaths.resolve(line);
                 if (!java.nio.file.Files.isRegularFile(p)) continue;
                 long size = java.nio.file.Files.size(p);
                 // A multi-megabyte file is a PDK, not a vendor device lib —
@@ -2073,7 +1665,7 @@ public class NetlistBuilder {
     }
 
     private static boolean isPreRunCommand(String trimmed) {
-        String lower = trimmed.toLowerCase();
+        String lower = trimmed.toLowerCase(java.util.Locale.ROOT);
         return lower.startsWith("save ") || lower.equals("save");
     }
 
@@ -2120,7 +1712,7 @@ public class NetlistBuilder {
         // R = (...)/mult; the subckt's own `mult` param only scales its
         // mismatch term and leaves the nominal resistance unchanged.
         int bulk = comp.nodeC >= 0 ? comp.nodeC : 0;
-        return String.format("XR%d %s %s %s %s W=%g L=%g m=%g",
+        return String.format(java.util.Locale.ROOT, "XR%d %s %s %s %s W=%g L=%g m=%g",
                 idx, nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
                 nodeRef(bulk, aliases), model, w, l, mult);
     }
@@ -2173,8 +1765,8 @@ public class NetlistBuilder {
             // area/perimeter params. The multiplier is ngspice's built-in
             // subcircuit `m` (parallel copies), which actually scales the
             // device — unlike the subckt's own `mult` param.
-            return String.format(
-                "XM%d %s %s %s %s %s%n+ L=%g W=%g m=%g",
+            return String.format(java.util.Locale.ROOT,
+                "XM%d %s %s %s %s %s\n+ L=%g W=%g m=%g",
                 idx,
                 nodeRef(drain, aliases), nodeRef(gate, aliases),
                 nodeRef(src, aliases),   nodeRef(bulk, aliases),
@@ -2200,8 +1792,8 @@ public class NetlistBuilder {
         // scales the (disabled-by-default) Monte-Carlo mismatch term and leaves
         // the operating point unchanged, whereas `m` actually multiplies the
         // device current/area.
-        return String.format(
-            "XM%d %s %s %s %s %s%n+ L=%g W=%g NF=%d%n+ AD=%g AS=%g%n+ PD=%g PS=%g%n+ NRD=%g NRS=%g%n+ SA=0 SB=0 SD=0 m=%g",
+        return String.format(java.util.Locale.ROOT,
+            "XM%d %s %s %s %s %s\n+ L=%g W=%g NF=%d\n+ AD=%g AS=%g\n+ PD=%g PS=%g\n+ NRD=%g NRS=%g\n+ SA=0 SB=0 SD=0 m=%g",
             idx,
             nodeRef(drain, aliases), nodeRef(gate, aliases),
             nodeRef(src, aliases),   nodeRef(bulk, aliases),
@@ -2225,7 +1817,7 @@ public class NetlistBuilder {
         double mf = comp.multParam > 0 ? comp.multParam : 1.0;
         // `m` (ngspice subcircuit multiplier) scales the nominal capacitance;
         // the subckt's own `mf` only feeds its mismatch term, so we drop it.
-        return String.format("XC%d %s %s %s W=%g L=%g m=%g",
+        return String.format(java.util.Locale.ROOT, "XC%d %s %s %s W=%g L=%g m=%g",
                 idx, nodeRef(comp.nodeA, aliases), nodeRef(comp.nodeB, aliases),
                 model, w, l, mf);
     }

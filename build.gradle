@@ -50,12 +50,79 @@ minecraft {
 
 sourceSets.main.resources { srcDir 'src/generated/resources' }
 
+// The ngspice the mod runs (NgSpiceBundle). Each ngspice-dist/<platform>/
+// folder, built by the scripts in ngspice/ or by CI, goes into the jar as
+// ngspice/<platform>/ with a MANIFEST of "sha256 size path" lines that the mod
+// checks the files against when it unpacks them. Platforms without a folder
+// are left out; on those the mod looks for ngspice on PATH.
+def ngspicePlatforms = ['windows-x86_64', 'linux-x86_64', 'linux-aarch64', 'macos-aarch64', 'macos-x86_64']
+def ngspiceDist = file('ngspice-dist')
+def ngspiceManifests = layout.buildDirectory.dir('generated/ngspice-manifests')
+
+tasks.register('ngspiceManifests') {
+    description = 'Writes the MANIFEST of each bundled ngspice platform.'
+    inputs.files(fileTree(ngspiceDist))
+    inputs.property('platforms', ngspicePlatforms)
+    outputs.dir(ngspiceManifests)
+    doLast {
+        def outRoot = ngspiceManifests.get().asFile
+        project.delete(outRoot)
+        ngspicePlatforms.each { platform ->
+            def dir = new File(ngspiceDist, platform)
+            if (!dir.isDirectory()) return
+            def rel = { File f -> dir.toPath().relativize(f.toPath()).toString().replace('\\', '/') }
+            def lines = fileTree(dir).files.sort { rel(it) }.collect { f ->
+                def md = java.security.MessageDigest.getInstance('SHA-256')
+                f.withInputStream { stream ->
+                    byte[] buf = new byte[65536]
+                    int n
+                    while ((n = stream.read(buf)) > 0) md.update(buf, 0, n)
+                }
+                "${md.digest().encodeHex()} ${f.length()} ${rel(f)}"
+            }
+            def manifest = new File(outRoot, "ngspice/${platform}/MANIFEST")
+            manifest.parentFile.mkdirs()
+            manifest.text = lines.join('\n') + '\n'
+            logger.lifecycle("Bundling ngspice for ${platform} (${lines.size()} files)")
+        }
+    }
+}
+
+tasks.named('processResources', ProcessResources) {
+    dependsOn 'ngspiceManifests'
+    from(ngspiceManifests)
+    ngspicePlatforms.each { platform ->
+        from(new File(ngspiceDist, platform)) { into "ngspice/${platform}" }
+    }
+}
+
 repositories {
     maven { url = "https://maven.minecraftforge.net/" }
+    mavenCentral()
 }
 
 dependencies {
     minecraft 'net.minecraftforge:forge:1.20.1-47.3.0'
+
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+// Tests build netlists from real blocks and, where this build bundles ngspice
+// for the machine running them, simulate them. The netlists are compared with
+// src/test/resources/golden; run `./gradlew test -PupdateGolden` to rewrite
+// those files after an intended change, then review the diff.
+tasks.named('test', Test) {
+    useJUnitPlatform()
+    systemProperty 'circuitsim.goldenDir', file('src/test/resources/golden').absolutePath
+    if (project.hasProperty('updateGolden')) {
+        systemProperty 'circuitsim.updateGolden', 'true'
+    }
+    testLogging {
+        events 'failed', 'skipped'
+        exceptionFormat 'full'
+        showStandardStreams = project.hasProperty('testOutput')
+    }
 }
 
 jar {

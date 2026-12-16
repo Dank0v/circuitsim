@@ -3,3 +3,8 @@ build/
 out/
 *.iml
 .idea/
+# ngspice binaries bundled into the jar: built by ngspice/*.sh or CI
+ngspice-dist/
+
+# Minecraft logs written by the tests (they run in the project folder)
+/logs/

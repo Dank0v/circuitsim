@@ -255,6 +255,70 @@ public class GraphScreen extends Screen {
         panelY = (this.height - PANEL_H) / 2;
         addRenderableWidget(Button.builder(Component.literal("Close"), b -> onClose())
                 .bounds(panelX + PANEL_W - 70, panelY + PANEL_H - 26, 62, 20).build());
+        String all = probeNames.size() == 1 ? "the series" : "all " + probeNames.size() + " series";
+        addRenderableWidget(Button.builder(Component.literal("Copy CSV"), b -> copyCsv())
+                .bounds(panelX + 8, panelY + PANEL_H - 26, 62, 20)
+                .tooltip(net.minecraft.client.gui.components.Tooltip.create(Component.literal(
+                        "Copy " + all + " of this result to the clipboard, as CSV")))
+                .build());
+        addRenderableWidget(Button.builder(Component.literal("Save CSV"), b -> saveCsv())
+                .bounds(panelX + 74, panelY + PANEL_H - 26, 62, 20)
+                .tooltip(net.minecraft.client.gui.components.Tooltip.create(Component.literal(
+                        "Save " + all + " of this result as a CSV file in circuitsim/exports")))
+                .build());
+    }
+
+    // ── export ──────────────────────────────────────────────────────────────
+
+    /** Text bigger than this isn't put on the clipboard; Save CSV handles it. */
+    private static final int MAX_CLIPBOARD_CHARS = 32 * 1024 * 1024;
+
+    private String csv() {
+        return com.circuitsim.simulation.GraphCsv.build(sweepComponentName, sweepUnit, sweepValues,
+                probeNames, probeUnits, probeData);
+    }
+
+    private void copyCsv() {
+        String text = csv();
+        if (text.length() > MAX_CLIPBOARD_CHARS) {
+            toast("Too big for the clipboard", "Use Save CSV instead.");
+            return;
+        }
+        minecraft.keyboardHandler.setClipboard(text);
+        toast("Graph copied", sweepValues.size() + " rows, " + (probeNames.size() + 1) + " columns, as CSV");
+    }
+
+    private void saveCsv() {
+        String stem = com.circuitsim.simulation.GraphCsv.fileStem(
+                probeNames.size() == 1 ? probeNames.get(0) : sweepComponentName);
+        String time = java.time.LocalDateTime.now().format(
+                java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"));
+        java.nio.file.Path dir = minecraft.gameDirectory.toPath().resolve("circuitsim").resolve("exports");
+        java.nio.file.Path file = dir.resolve(stem + "-" + time + ".csv");
+        try {
+            java.nio.file.Files.createDirectories(dir);
+            java.nio.file.Files.writeString(file, csv(), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (java.io.IOException | RuntimeException e) {
+            toast("Couldn't save the CSV", String.valueOf(e.getMessage()));
+            return;
+        }
+        toast("Graph saved", "circuitsim/exports/" + file.getFileName());
+        if (minecraft.player != null) {
+            // Clickable, like the screenshot message: opens the file.
+            minecraft.player.displayClientMessage(Component.literal("[CircuitSim] Saved the graph as ")
+                    .append(Component.literal(file.getFileName().toString()).withStyle(st -> st
+                            .withUnderlined(true)
+                            .withColor(net.minecraft.ChatFormatting.AQUA)
+                            .withClickEvent(new net.minecraft.network.chat.ClickEvent(
+                                    net.minecraft.network.chat.ClickEvent.Action.OPEN_FILE,
+                                    file.toAbsolutePath().toString())))), false);
+        }
+    }
+
+    private void toast(String title, String message) {
+        net.minecraft.client.gui.components.toasts.SystemToast.addOrUpdate(minecraft.getToasts(),
+                net.minecraft.client.gui.components.toasts.SystemToast.SystemToastIds.PERIODIC_NOTIFICATION,
+                Component.literal(title), Component.literal(message));
     }
 
     // ── slot assignment ─────────────────────────────────────────────────────
@@ -1614,22 +1678,22 @@ public class GraphScreen extends Screen {
         for (int i = 0; i < tiers.length; i++) {
             if (abs >= tiers[i][0] && abs < tiers[i][1]) {
                 double scaled = val / tiers[i][2];
-                return trimZeros(String.format("%.2f", scaled)) + names[i];
+                return trimZeros(String.format(java.util.Locale.ROOT, "%.2f", scaled)) + names[i];
             }
         }
-        return trimZeros(String.format("%.2f", val));
+        return trimZeros(String.format(java.util.Locale.ROOT, "%.2f", val));
     }
 
     private static String fmtFreqDecade(double freq) {
-        if (freq >= 1e12) return trimZeros(String.format("%.2f", freq / 1e12)) + "T";
-        if (freq >= 1e9)  return trimZeros(String.format("%.2f", freq / 1e9))  + "G";
-        if (freq >= 1e6)  return trimZeros(String.format("%.2f", freq / 1e6))  + "M";
-        if (freq >= 1e3)  return trimZeros(String.format("%.2f", freq / 1e3))  + "k";
-        if (freq >= 1)    return trimZeros(String.format("%.2f", freq));
-        if (freq >= 1e-3) return trimZeros(String.format("%.2f", freq / 1e-3)) + "m";
-        if (freq >= 1e-6) return trimZeros(String.format("%.2f", freq / 1e-6)) + "u";
-        if (freq >= 1e-9) return trimZeros(String.format("%.2f", freq / 1e-9)) + "n";
-        return trimZeros(String.format("%.2g", freq));
+        if (freq >= 1e12) return trimZeros(String.format(java.util.Locale.ROOT, "%.2f", freq / 1e12)) + "T";
+        if (freq >= 1e9)  return trimZeros(String.format(java.util.Locale.ROOT, "%.2f", freq / 1e9))  + "G";
+        if (freq >= 1e6)  return trimZeros(String.format(java.util.Locale.ROOT, "%.2f", freq / 1e6))  + "M";
+        if (freq >= 1e3)  return trimZeros(String.format(java.util.Locale.ROOT, "%.2f", freq / 1e3))  + "k";
+        if (freq >= 1)    return trimZeros(String.format(java.util.Locale.ROOT, "%.2f", freq));
+        if (freq >= 1e-3) return trimZeros(String.format(java.util.Locale.ROOT, "%.2f", freq / 1e-3)) + "m";
+        if (freq >= 1e-6) return trimZeros(String.format(java.util.Locale.ROOT, "%.2f", freq / 1e-6)) + "u";
+        if (freq >= 1e-9) return trimZeros(String.format(java.util.Locale.ROOT, "%.2f", freq / 1e-9)) + "n";
+        return trimZeros(String.format(java.util.Locale.ROOT, "%.2g", freq));
     }
 
     private static String trimZeros(String s) {

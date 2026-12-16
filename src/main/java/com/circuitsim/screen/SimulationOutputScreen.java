@@ -147,9 +147,9 @@ public class SimulationOutputScreen extends Screen {
         matchSourceLines.clear();
         String q = searchBox == null ? "" : searchBox.getValue();
         if (q == null || q.isEmpty()) return;
-        String lower = q.toLowerCase();
+        String lower = q.toLowerCase(java.util.Locale.ROOT);
         for (int i = 0; i < sourceLines.size(); i++) {
-            if (sourceLines.get(i).toLowerCase().contains(lower)) {
+            if (sourceLines.get(i).toLowerCase(java.util.Locale.ROOT).contains(lower)) {
                 matchSourceLines.add(i);
             }
         }
@@ -227,7 +227,7 @@ public class SimulationOutputScreen extends Screen {
         int visible = visibleLineCount();
         int y = contentY;
 
-        String q = searchBox == null ? "" : searchBox.getValue().toLowerCase();
+        String q = searchBox == null ? "" : searchBox.getValue().toLowerCase(java.util.Locale.ROOT);
         boolean hasQ = !q.isEmpty();
         int currentSrc = (currentMatch >= 0 && currentMatch < matchSourceLines.size())
                 ? matchSourceLines.get(currentMatch) : -1;
@@ -237,7 +237,7 @@ public class SimulationOutputScreen extends Screen {
             int srcIdx = srcOfDisplay.get(idx);
             String src = sourceLines.get(srcIdx);
 
-            if (hasQ && src.toLowerCase().contains(q)) {
+            if (hasQ && src.toLowerCase(java.util.Locale.ROOT).contains(q)) {
                 int bg = (srcIdx == currentSrc) ? C_HIT : C_MATCH;
                 g.fill(contentX - 2, y - 1, contentX + contentW, y + lineHeight - 2, bg);
             }

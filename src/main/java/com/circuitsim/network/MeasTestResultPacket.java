@@ -33,8 +33,4 @@ public class MeasTestResultPacket {
     public static MeasTestResultPacket decode(FriendlyByteBuf buf) {
         return new MeasTestResultPacket(buf);
     }
-
-    public void handle() {
-        com.circuitsim.screen.MeasBuilderScreen.onTestResult(lines);
-    }
 }

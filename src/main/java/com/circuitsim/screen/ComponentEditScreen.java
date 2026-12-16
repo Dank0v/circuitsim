@@ -965,64 +965,9 @@ public class ComponentEditScreen
         return mx >= x && mx < x + w && my >= y && my < y + h;
     }
 
+    /** SI-suffixed number parser — the shared implementation lives in {@link com.circuitsim.simulation.SiFormat}. */
     public static double parseSI(String raw) throws NumberFormatException {
-        if (raw == null) throw new NumberFormatException("null input");
-        String s = raw.trim();
-        if (s.isEmpty()) throw new NumberFormatException("empty input");
-
-        // Skip the Double.parseDouble fast path when the string has a trailing
-        // letter — Java treats "300f"/"300d"/"300F"/"300D" as valid float /
-        // double type-suffixed literals and returns 300.0, swallowing the SI
-        // prefix. We want the regex below to claim those cases instead.
-        char last = s.charAt(s.length() - 1);
-        boolean hasSuffix = Character.isLetter(last) || last == 'Ω' || last == 'µ';
-        if (!hasSuffix) {
-            try {
-                return Double.parseDouble(s);
-            } catch (NumberFormatException ignored) {}
-        }
-
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile(
-            "^([+\\-]?[0-9]*\\.?[0-9]+(?:[eE][+\\-]?[0-9]+)?)(\\s*)([a-zA-Zµ]+)$"
-        ).matcher(s);
-        if (!m.matches()) throw new NumberFormatException(
-            "Cannot parse: " + raw
-        );
-
-        double base = Double.parseDouble(m.group(1));
-        String suffix = m.group(3);
-
-        double multiplier = switch (suffix) {
-            case "f" -> 1e-15;
-            case "p" -> 1e-12;
-            case "n" -> 1e-9;
-            case "u", "µ" -> 1e-6;
-            case "m" -> 1e-3;
-            case "k", "K" -> 1e3;
-            case "M", "Meg", "meg", "MEG" -> 1e6;
-            case "G" -> 1e9;
-            case "T" -> 1e12;
-            default -> {
-                String stripped = suffix.replaceAll("[\u03A9FHVAROhm]+$", "");
-                if (stripped.isEmpty()) yield 1.0;
-                yield switch (stripped) {
-                    case "f" -> 1e-15;
-                    case "p" -> 1e-12;
-                    case "n" -> 1e-9;
-                    case "u", "µ" -> 1e-6;
-                    case "m" -> 1e-3;
-                    case "k", "K" -> 1e3;
-                    case "M", "Meg", "meg", "MEG" -> 1e6;
-                    case "G" -> 1e9;
-                    case "T" -> 1e12;
-                    default -> throw new NumberFormatException(
-                        "Unknown suffix: " + suffix
-                    );
-                };
-            }
-        };
-
-        return base * multiplier;
+        return com.circuitsim.simulation.SiFormat.parse(raw);
     }
 
     /** SI-suffixed display format — the shared implementation lives in {@link com.circuitsim.simulation.SiFormat}. */
@@ -1232,7 +1177,7 @@ public class ComponentEditScreen
     /** Formats a stored W/L for its text box per the active unit convention. */
     private String formatLengthForField(double v) {
         return lengthInMicrons()
-                ? trimTrailingZeros(String.format("%.6f", v)) // micron magnitude, e.g. "0.15"
+                ? trimTrailingZeros(String.format(java.util.Locale.ROOT, "%.6f", v)) // micron magnitude, e.g. "0.15"
                 : formatValue(v);                              // SI meters, e.g. "150n"
     }
 
@@ -1276,21 +1221,14 @@ public class ComponentEditScreen
                 continue; // leave whatever the user typed
             }
             box.setValue(newUm
-                    ? trimTrailingZeros(String.format("%.6f", meters * 1e6)) // m -> µm magnitude
+                    ? trimTrailingZeros(String.format(java.util.Locale.ROOT, "%.6f", meters * 1e6)) // m -> µm magnitude
                     : formatValue(meters));                                   // SI meters
         }
     }
 
-    /** True if the string looks like a variable name (letter, then [A-Za-z0-9_]*). */
+    /** True if the string looks like a variable name; see {@link com.circuitsim.simulation.SiFormat#isIdentifier}. */
     public static boolean isIdentifier(String s) {
-        if (s == null || s.isEmpty()) return false;
-        char c0 = s.charAt(0);
-        if (!Character.isLetter(c0) && c0 != '_') return false;
-        for (int i = 1; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (!Character.isLetterOrDigit(c) && c != '_') return false;
-        }
-        return true;
+        return com.circuitsim.simulation.SiFormat.isIdentifier(s);
     }
 
     private String getValueLabel(String type) {

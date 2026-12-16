@@ -305,8 +305,7 @@ public abstract class Controlled2x3Block extends Block implements EntityBlock {
         if (anchor == null) return InteractionResult.PASS;
 
         if (level.isClientSide) {
-            net.minecraft.client.Minecraft.getInstance().setScreen(
-                    new com.circuitsim.screen.ControlledSourceEditScreen(anchor, displayName(), valueLabel()));
+            com.circuitsim.client.ClientHooks.openControlledSourceScreen(anchor, displayName(), valueLabel());
         }
         return InteractionResult.SUCCESS;
     }

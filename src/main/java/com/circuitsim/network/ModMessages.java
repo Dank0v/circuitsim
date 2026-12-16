@@ -1,6 +1,7 @@
 package com.circuitsim.network;
 
 import com.circuitsim.CircuitSimMod;
+import com.circuitsim.client.ClientPacketHandlers;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraftforge.network.NetworkDirection;
@@ -13,7 +14,9 @@ import java.util.function.Supplier;
 
 public class ModMessages {
 
-    private static final String PROTOCOL_VERSION = "14";  // bumped for the measurement-builder packets
+    // 15: graphs and output text go in pieces (ChunkedPayloadPacket); the
+    // unused SimulationResultPacket is gone.
+    private static final String PROTOCOL_VERSION = "15";
 
     public static final SimpleChannel INSTANCE = NetworkRegistry.newSimpleChannel(
             new ResourceLocation(CircuitSimMod.MODID, "main"),
@@ -117,22 +120,12 @@ public class ModMessages {
                 .add();
 
         // ── client-bound ──────────────────────────────────────────────────────
-        INSTANCE.messageBuilder(SimulationResultPacket.class, packetId++, NetworkDirection.PLAY_TO_CLIENT)
-                .encoder(SimulationResultPacket::encode)
-                .decoder(SimulationResultPacket::decode)
-                .consumerMainThread(ModMessages::handleSimulationResult)
-                .add();
-
-        INSTANCE.messageBuilder(GraphDataPacket.class, packetId++, NetworkDirection.PLAY_TO_CLIENT)
-                .encoder(GraphDataPacket::encode)
-                .decoder(GraphDataPacket::decode)
-                .consumerMainThread(ModMessages::handleGraphData)
-                .add();
-
-        INSTANCE.messageBuilder(SimulationOutputPacket.class, packetId++, NetworkDirection.PLAY_TO_CLIENT)
-                .encoder(SimulationOutputPacket::encode)
-                .decoder(SimulationOutputPacket::decode)
-                .consumerMainThread(ModMessages::handleSimulationOutput)
+        // Client-bound handlers hand over to ClientPacketHandlers, which a
+        // dedicated server never loads: it runs only on the receiving side.
+        INSTANCE.messageBuilder(ChunkedPayloadPacket.class, packetId++, NetworkDirection.PLAY_TO_CLIENT)
+                .encoder(ChunkedPayloadPacket::encode)
+                .decoder(ChunkedPayloadPacket::decode)
+                .consumerMainThread(ModMessages::handleChunkedPayload)
                 .add();
 
         INSTANCE.messageBuilder(OperatingPointPacket.class, packetId++, NetworkDirection.PLAY_TO_CLIENT)
@@ -234,26 +227,15 @@ public class ModMessages {
         ctx.get().setPacketHandled(true);
     }
 
-    private static void handleSimulationResult(SimulationResultPacket msg,
-                                                Supplier<NetworkEvent.Context> ctx) {
-        ctx.get().enqueueWork(() -> msg.handle());
-        ctx.get().setPacketHandled(true);
-    }
-
-    private static void handleGraphData(GraphDataPacket msg,
-                                         Supplier<NetworkEvent.Context> ctx) {
-        msg.handle(ctx.get());
-    }
-
-    private static void handleSimulationOutput(SimulationOutputPacket msg,
-                                                Supplier<NetworkEvent.Context> ctx) {
-        ctx.get().enqueueWork(msg::handle);
+    private static void handleChunkedPayload(ChunkedPayloadPacket msg,
+                                             Supplier<NetworkEvent.Context> ctx) {
+        ctx.get().enqueueWork(() -> ClientPacketHandlers.chunk(msg));
         ctx.get().setPacketHandled(true);
     }
 
     private static void handleOperatingPoint(OperatingPointPacket msg,
                                               Supplier<NetworkEvent.Context> ctx) {
-        ctx.get().enqueueWork(msg::handle);
+        ctx.get().enqueueWork(() -> ClientPacketHandlers.operatingPoint(msg));
         ctx.get().setPacketHandled(true);
     }
 
@@ -271,13 +253,13 @@ public class ModMessages {
 
     private static void handleMeasSignals(MeasSignalsPacket msg,
                                            Supplier<NetworkEvent.Context> ctx) {
-        ctx.get().enqueueWork(msg::handle);
+        ctx.get().enqueueWork(() -> ClientPacketHandlers.measSignals(msg));
         ctx.get().setPacketHandled(true);
     }
 
     private static void handleMeasTestResult(MeasTestResultPacket msg,
                                               Supplier<NetworkEvent.Context> ctx) {
-        ctx.get().enqueueWork(msg::handle);
+        ctx.get().enqueueWork(() -> ClientPacketHandlers.measTestResult(msg));
         ctx.get().setPacketHandled(true);
     }
 

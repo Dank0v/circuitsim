@@ -51,6 +51,12 @@ public class ParametricResultCache {
          * button.
          */
         public int          fftSessionId = -1;
+        /**
+         * The player whose simulation produced this result: only they (and
+         * operators) may open it with {@code /circuitsim graph|output}. Null
+         * for results made outside a player's run.
+         */
+        public java.util.UUID owner;
 
         public ResultSet(String sweepComponentName, String sweepUnit,
                          List<Double> sweepValues,
@@ -122,20 +128,39 @@ public class ParametricResultCache {
         }
     }
 
+    /** Results kept per player; a player's oldest goes first. */
     private static final int MAX_SESSIONS = 10;
+    /** Results kept in all, whoever made them, to bound the memory they hold. */
+    private static final int MAX_TOTAL = 40;
 
     private static final LinkedHashMap<Integer, ResultSet> cache = new LinkedHashMap<>() {
         @Override
         protected boolean removeEldestEntry(Map.Entry<Integer, ResultSet> eldest) {
-            return size() > MAX_SESSIONS;
+            return size() > MAX_TOTAL;
         }
     };
 
     private static int nextId = 0;
 
+    /**
+     * Stores a result and returns its session id. A result stored during a
+     * player's run ({@link SimulationRun#current()}) belongs to that player.
+     */
     public static synchronized int store(ResultSet rs) {
+        SimulationRun run = SimulationRun.current();
+        if (rs.owner == null && run != null) rs.owner = run.owner;
         int id = nextId++;
         cache.put(id, rs);
+
+        Integer oldestOfOwner = null;
+        int ofOwner = 0;
+        for (Map.Entry<Integer, ResultSet> e : cache.entrySet()) {
+            if (java.util.Objects.equals(e.getValue().owner, rs.owner)) {
+                if (oldestOfOwner == null) oldestOfOwner = e.getKey();
+                ofOwner++;
+            }
+        }
+        if (ofOwner > MAX_SESSIONS) cache.remove(oldestOfOwner);
         return id;
     }
 

@@ -38,7 +38,7 @@ public class ControlledSourceUpdatePacket {
         this.pos             = buf.readBlockPos();
         this.value           = buf.readDouble();
         this.componentNumber = buf.readVarInt();
-        this.valueExpr       = buf.readUtf(64);
+        this.valueExpr = NetText.line(buf.readUtf(64));
     }
 
     public void encode(FriendlyByteBuf buf) {
@@ -57,6 +57,7 @@ public class ControlledSourceUpdatePacket {
         if (player == null) return;
         Level level = player.level();
         if (!level.isLoaded(pos)) return;
+        if (!PacketGuard.mayEdit(player, pos)) return;
 
         BlockState state = level.getBlockState(pos);
         if (!(state.getBlock() instanceof Controlled2x3Block)) return;

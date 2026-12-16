@@ -1,11 +1,14 @@
 package com.circuitsim.network;
 
+import com.circuitsim.simulation.SiFormat;
 import com.circuitsim.blockentity.ComponentBlockEntity;
-import com.circuitsim.screen.ComponentEditScreen;
 import com.circuitsim.screen.MeasCatalog;
 import com.circuitsim.simulation.CircuitExtractor;
 import com.circuitsim.simulation.NetlistBuilder;
 import com.circuitsim.simulation.NgSpiceRunner;
+import com.circuitsim.simulation.SiFormat;
+import com.circuitsim.simulation.LibraryPaths;
+import com.circuitsim.simulation.SimulationRun;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.server.level.ServerPlayer;
@@ -50,7 +53,7 @@ public class MeasTestPacket {
         this.pos = buf.readBlockPos();
         int n = Math.min(buf.readVarInt(), MAX_LINES);
         candidateLines = new ArrayList<>(n);
-        for (int i = 0; i < n; i++) candidateLines.add(buf.readUtf(512));
+        for (int i = 0; i < n; i++) candidateLines.add(NetText.line(buf.readUtf(512)));
     }
 
     public void encode(FriendlyByteBuf buf) {
@@ -69,6 +72,7 @@ public class MeasTestPacket {
         if (player == null) return;
         Level level = player.level();
         if (!level.isLoaded(pos)) return;
+        if (!PacketGuard.mayUse(player, pos)) return;
 
         CircuitExtractor.ExtractionResult ex = CircuitExtractor.extract(level, pos);
         if (!ex.success) {
@@ -99,13 +103,40 @@ public class MeasTestPacket {
         final String dcSrc = sim.getDcSource1(), dcStart = sim.getDcStart1(),
                      dcStop = sim.getDcStop1(), dcStep = sim.getDcStep1();
 
+        // Same rules as a simulation: libraries from the libs folder only for
+        // players without full access, and one run per player.
+        boolean fullAccess = PacketGuard.hasFullAccess(player);
+        if (!fullAccess) {
+            String why = LibraryPaths.checkSettings(pdkLibPath, pdkLibPaths, ngBehavior);
+            if (why != null) {
+                reply(player, List.of("Test failed: " + why));
+                return;
+            }
+        }
+        SimulationRun run = SimulationRun.begin(player.getUUID(), !fullAccess);
+        if (run == null) {
+            reply(player, List.of("Test failed: your previous simulation is still running "
+                    + "(/circuitsim cancel stops it)."));
+            return;
+        }
         Thread worker = new Thread(
-            () -> runTest(player, ex, analysis, pdkName, pdkLibPath, pdkLibPaths,
-                    ngBehavior, simTemp, acP1, acP2, acP3, trP1, trP2,
-                    dcSrc, dcStart, dcStop, dcStep),
+            () -> run.execute(() -> {
+                try {
+                    runTest(player, ex, analysis, pdkName, pdkLibPath, pdkLibPaths,
+                            ngBehavior, simTemp, acP1, acP2, acP3, trP1, trP2,
+                            dcSrc, dcStart, dcStop, dcStep);
+                } catch (SimulationRun.Cancelled c) {
+                    reply(player, List.of("Test cancelled."));
+                }
+            }),
             "CircuitSim-MeasTest");
         worker.setDaemon(true);
-        worker.start();
+        try {
+            worker.start();
+        } catch (RuntimeException | Error e) {
+            run.finish();
+            throw e;
+        }
     }
 
     private void runTest(ServerPlayer player, CircuitExtractor.ExtractionResult ex,
@@ -127,19 +158,19 @@ public class MeasTestPacket {
             switch (analysis) {
                 case "AC" -> netlist = NetlistBuilder.buildAcNetlist(
                         ex.components, ex.probes, ex.currentProbes,
-                        ComponentEditScreen.parseSI(acP1), ComponentEditScreen.parseSI(acP2),
-                        (int) Math.round(ComponentEditScreen.parseSI(acP3)),
+                        SiFormat.parse(acP1), SiFormat.parse(acP2),
+                        (int) Math.round(SiFormat.parse(acP3)),
                         pdkName, pdkLibPath, pdkLibPaths, ngBehavior, cmds, ex.userPlots);
                 case "TRAN" -> netlist = NetlistBuilder.buildTranNetlist(
                         ex.components, ex.probes, ex.currentProbes,
-                        ComponentEditScreen.parseSI(trP1), ComponentEditScreen.parseSI(trP2),
+                        SiFormat.parse(trP1), SiFormat.parse(trP2),
                         pdkName, pdkLibPath, pdkLibPaths, ngBehavior, cmds, ex.userPlots);
                 case "DC" -> netlist = NetlistBuilder.buildDcNetlist(
                         ex.components, ex.probes, ex.currentProbes,
                         dcSrc.trim(),
-                        ComponentEditScreen.parseSI(dcStart),
-                        ComponentEditScreen.parseSI(dcStop),
-                        ComponentEditScreen.parseSI(dcStep),
+                        SiFormat.parse(dcStart),
+                        SiFormat.parse(dcStop),
+                        SiFormat.parse(dcStep),
                         false, "", 0, 0, 1,
                         pdkName, pdkLibPath, pdkLibPaths, ngBehavior, cmds, ex.userPlots);
                 case "OP" -> netlist = NetlistBuilder.buildNetlist(

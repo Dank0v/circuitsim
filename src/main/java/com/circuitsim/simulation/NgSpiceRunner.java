@@ -1,19 +1,51 @@
 package com.circuitsim.simulation;
 
+import com.circuitsim.CircuitSimConfig;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 public class NgSpiceRunner {
 
+    private static final Logger LOG = LogManager.getLogger();
+
     private static final String[] CANDIDATES = { "ngspice_con", "ngspice" };
+
+    /**
+     * How to start ngspice: the program, the changes to its environment, and
+     * where it came from, in words for the log.
+     */
+    private record Launcher(String executable, Map<String, String> envSet, List<String> envRemove,
+                            String origin) {}
+
+    /** The ngspice found on PATH, once probed; cleared when it fails to start. */
+    private static Launcher systemLauncher;
+
+    /** The last launcher written to the log, so each change is logged once. */
+    private static Launcher loggedLauncher;
+
+    /** ngspice processes running now, so {@link #stopAll} can end them. */
+    private static final Set<Process> LIVE = ConcurrentHashMap.newKeySet();
+
+    /** Bumped by {@link #stopAll}: a run that sees it change was stopped on purpose. */
+    private static final AtomicInteger STOP_GENERATION = new AtomicInteger();
+
+    static {
+        Runtime.getRuntime().addShutdownHook(new Thread(NgSpiceRunner::stopAll, "CircuitSim-ngspice-stop"));
+    }
 
     public static class Result {
         public List<String>  output   = new ArrayList<>();
@@ -95,14 +127,14 @@ public class NgSpiceRunner {
         public String getNodeVoltage(String netName) {
             if (netName == null) return "N/A";
             if ("0".equals(netName)) return "0V (Ground)";
-            String key = "v(" + netName.toLowerCase() + ")";
+            String key = "v(" + netName.toLowerCase(java.util.Locale.ROOT) + ")";
             if (values.containsKey(key))
                 return SiFormat.value(values.get(key)) + "V";
             return "N/A";
         }
 
         public String getBranchCurrent(String sourceName) {
-            String key = "i(" + sourceName.toLowerCase() + ")";
+            String key = "i(" + sourceName.toLowerCase(java.util.Locale.ROOT) + ")";
             if (values.containsKey(key))
                 return SiFormat.value(values.get(key)) + "A";
             return "N/A";
@@ -149,7 +181,7 @@ public class NgSpiceRunner {
         }
         sweep.rawStdout = fullOutput;
 
-        String lower = fullOutput.toLowerCase();
+        String lower = fullOutput.toLowerCase(java.util.Locale.ROOT);
         if (lower.contains("fatal") || lower.contains("no dc path")
                 || lower.contains("singular matrix")) {
             sweep.error = "ngspice error:\n" + fullOutput.trim();
@@ -193,7 +225,7 @@ public class NgSpiceRunner {
         if (result.error != null) return result;
         result.rawStdout = fullOutput;
 
-        String lower = fullOutput.toLowerCase();
+        String lower = fullOutput.toLowerCase(java.util.Locale.ROOT);
         if (lower.contains("fatal") || lower.contains("no dc path")
                 || lower.contains("singular matrix")) {
             result.error = "ngspice error:\n" + fullOutput.trim();
@@ -202,7 +234,7 @@ public class NgSpiceRunner {
 
         parseByType(netlist, fullOutput, result);
 
-        String netlistLower = netlist.toLowerCase();
+        String netlistLower = netlist.toLowerCase(java.util.Locale.ROOT);
         boolean isNoise = netlistLower.contains(".noise ");
         boolean isAc    = netlistLower.contains(".ac ");
         boolean isTran  = netlistLower.contains(".tran ");
@@ -235,16 +267,44 @@ public class NgSpiceRunner {
     }
 
     /**
-     * Writes the netlist into a fresh temp dir (after PSpice-POLY include
+     * Writes the netlist into a fresh work folder (after PSpice-POLY include
      * preprocessing and optional .spiceinit emission), runs ngspice in batch
      * mode, and returns the merged stdout/stderr. On failure sets
-     * {@code result.error} and returns the empty string.
+     * {@code result.error} and returns the empty string. The work folder is
+     * deleted afterwards, whatever happened.
      */
     private static String execute(String netlist, String ngBehavior, Result result) {
-        Path tempDir, netlistFile;
+        // Definitions of the generic models a blank model name stands for.
+        // SimulatePacket already adds them (so View Netlist shows them);
+        // this covers every other caller and is a no-op after that.
+        netlist = BuiltinModels.inject(netlist);
+
+        // A player's run: stop if it was cancelled, and hold a restricted
+        // player's deck to the safe subset of ngspice.
+        SimulationRun run = SimulationRun.current();
+        if (run != null) {
+            run.checkCancelled();
+            if (run.restricted) {
+                String why = DeckPolicy.check(netlist, LibraryPaths::whyNotAllowed);
+                if (why != null) {
+                    result.error = why;
+                    return "";
+                }
+            }
+        }
+
+        Launcher launcher;
         try {
-            tempDir     = Files.createTempDirectory("circuitsim");
-            netlistFile = tempDir.resolve("circuit.cir");
+            launcher = launcher();
+        } catch (IOException e) {
+            result.error = e.getMessage();
+            return "";
+        }
+
+        Path tempDir = null;
+        try {
+            tempDir = NgSpiceBundle.newWorkDir();
+            Path netlistFile = tempDir.resolve("circuit.cir");
             // PSpice .lib files often use POLY E/F/G/H sources with comma+paren
             // controller syntax. ngspice's psa translator turns them into broken
             // xspice a-elements ("MIF-ERROR - unable to find definition of model
@@ -261,7 +321,7 @@ public class NgSpiceRunner {
             // netlist, so this is the only place the setting takes effect. psa mode
             // emits .INCLUDE rather than .lib (PSpice has no hierarchical library
             // resolution), so we trigger on either token.
-            String netlistUpper = netlist.toUpperCase();
+            String netlistUpper = netlist.toUpperCase(java.util.Locale.ROOT);
             boolean hasLibDirective = netlistUpper.contains(".LIB ") || netlistUpper.contains(".INCLUDE");
             if (hasLibDirective) {
                 String mode = (ngBehavior != null && !ngBehavior.isBlank()) ? ngBehavior : "hsa";
@@ -280,61 +340,98 @@ public class NgSpiceRunner {
                     w.write("set ngbehavior=" + mode + "\n");
                 }
             }
+            return runProcess(launcher, netlistFile, tempDir, result);
         } catch (IOException e) {
-            result.error = "Failed to create temporary netlist file: " + e.getMessage();
+            result.error = "Couldn't write the simulation files: " + e.getMessage();
             return "";
+        } finally {
+            NgSpiceBundle.deleteTreeQuietly(tempDir);
         }
+    }
 
-        String executable = resolveExecutable();
-        if (executable == null) {
-            result.error = "ngspice was not found. Please install ngspice and ensure " +
-                    "ngspice_con.exe (or ngspice) is on your PATH.";
-            return "";
-        }
+    /**
+     * Runs ngspice on {@code netlistFile} with {@code dir} as its working
+     * folder. Its output goes to a file rather than a pipe, so the wait below
+     * can time out: a pipe would have to be drained first, which blocks until
+     * ngspice exits.
+     */
+    private static String runProcess(Launcher launcher, Path netlistFile, Path dir, Result result) {
+        Path outFile = dir.resolve("ngspice-output.txt");
+        ProcessBuilder pb = new ProcessBuilder(launcher.executable(), "-b",
+                netlistFile.toAbsolutePath().toString());
+        pb.directory(dir.toFile());
+        pb.redirectErrorStream(true);
+        pb.redirectOutput(outFile.toFile());
+        Map<String, String> env = pb.environment();
+        launcher.envRemove().forEach(env::remove);
+        env.putAll(launcher.envSet());
 
+        int generation = STOP_GENERATION.get();
         Process process;
         try {
-            ProcessBuilder pb = new ProcessBuilder(executable, "-b",
-                    netlistFile.toAbsolutePath().toString());
-            pb.redirectErrorStream(true);
-            pb.directory(tempDir.toFile());
             process = pb.start();
         } catch (IOException e) {
-            result.error = "Failed to start " + executable + ": " + e.getMessage();
+            forgetSystemLauncher();
+            result.error = "Couldn't start " + launcher.executable() + ": " + e.getMessage();
             return "";
         }
-
-        String fullOutput;
+        LIVE.add(process);
+        SimulationRun run = SimulationRun.current();
+        if (run != null) run.attach(process);
+        int timeout = CircuitSimConfig.ngspiceTimeoutSeconds();
         try {
-            fullOutput = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            result.error = "Failed to read ngspice output: " + e.getMessage();
-            return "";
-        }
-
-        try {
-            boolean finished = process.waitFor(30, java.util.concurrent.TimeUnit.SECONDS);
-            if (!finished) {
-                process.destroyForcibly();
-                result.error = "ngspice timed out.";
+            try {
+                process.getOutputStream().close();   // batch mode reads no input
+            } catch (IOException ignored) {}
+            if (!process.waitFor(timeout, TimeUnit.SECONDS)) {
+                kill(process);
+                process.waitFor(5, TimeUnit.SECONDS);   // let it release its files
+                result.error = "ngspice ran longer than " + timeout + " s and was stopped. "
+                        + "If the simulation needs more time, raise ngspice.timeoutSeconds "
+                        + "in config/circuitsim-common.toml.";
                 return "";
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            process.destroyForcibly();
+            kill(process);
             result.error = "ngspice was interrupted.";
             return "";
+        } finally {
+            LIVE.remove(process);
+            if (run != null) run.detach(process);
         }
+        if (run != null) run.checkCancelled();
+        if (STOP_GENERATION.get() != generation) {
+            result.error = "The simulation was stopped because the server is shutting down.";
+            return "";
+        }
+        try {
+            return new String(Files.readAllBytes(outFile), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            result.error = "Couldn't read ngspice's output: " + e.getMessage();
+            return "";
+        }
+    }
 
-        try { Files.deleteIfExists(netlistFile); Files.deleteIfExists(tempDir); }
-        catch (IOException ignored) {}
+    /**
+     * Stops every running ngspice and anything it started (a Commands-block
+     * {@code shell} command, say). Runs when the server stops and when the JVM
+     * exits, so no simulation outlives the game.
+     */
+    public static void stopAll() {
+        STOP_GENERATION.incrementAndGet();
+        for (Process p : LIVE) kill(p);
+    }
 
-        return fullOutput;
+    /** Ends {@code p} and everything it started. */
+    static void kill(Process p) {
+        p.descendants().forEach(ProcessHandle::destroyForcibly);
+        p.destroyForcibly();
     }
 
     /** Routes {@code output} to the parser matching the netlist's analysis card. */
     private static void parseByType(String netlist, String output, Result result) {
-        String netlistLower = netlist.toLowerCase();
+        String netlistLower = netlist.toLowerCase(java.util.Locale.ROOT);
         if (netlistLower.contains(".noise ")) {
             parseNoiseOutput(output, result);
         } else if (netlistLower.contains(".tran ")) {
@@ -365,7 +462,7 @@ public class NgSpiceRunner {
 
         for (int i = 0; i < lines.length; i++) {
             String trimmed = lines[i].trim();
-            if (!trimmed.toLowerCase().startsWith("index")) continue;
+            if (!trimmed.toLowerCase(java.util.Locale.ROOT).startsWith("index")) continue;
 
             String[] headerToks = trimmed.split("\\s+");
             if (headerToks.length < 3) continue;
@@ -395,7 +492,7 @@ public class NgSpiceRunner {
                         result.fftData.computeIfAbsent(freq, k -> new LinkedHashMap<>());
 
                 for (int col = 2; col < tok.length && col < headerToks.length; col++) {
-                    String hdr = headerToks[col].toLowerCase();
+                    String hdr = headerToks[col].toLowerCase(java.util.Locale.ROOT);
                     double mag = parseComplexMag(tok[col]);
                     if (Double.isNaN(mag)) continue;
                     rowMap.put(hdr + "_mag", mag);
@@ -415,8 +512,9 @@ public class NgSpiceRunner {
             String[] parts = line.split("=", 2);
             if (parts.length != 2) continue;
             String keyOriginal = parts[0].trim();
-            String keyLower    = keyOriginal.toLowerCase();
+            String keyLower    = keyOriginal.toLowerCase(java.util.Locale.ROOT);
             String valStr      = parts[1].trim();
+            if (isResourceSummary(keyOriginal, valStr)) continue;
             // Need a parseable leading numeric token for both v/i and extras.
             String[] valToks = valStr.split("\\s+");
             if (valToks.length == 0) continue;
@@ -442,6 +540,15 @@ public class NgSpiceRunner {
      * whitespace in the key; real print names ({@code @m.xm1[gm]},
      * {@code i(vm1)}, custom {@code let}-defined identifiers) do not.
      */
+    /**
+     * ngspice ends a batch run with a memory summary ("Stack = 0 bytes.",
+     * "Library pages = 1.617 MB." and so on). Only the stack line has a
+     * one-word name, so it alone would pass for a printed value.
+     */
+    private static boolean isResourceSummary(String keyOriginal, String valStr) {
+        return keyOriginal.equalsIgnoreCase("stack") && valStr.endsWith("bytes.");
+    }
+
     private static boolean isUserPrintKey(String keyOriginal) {
         if (keyOriginal == null || keyOriginal.isEmpty()) return false;
         for (int i = 0; i < keyOriginal.length(); i++) {
@@ -486,7 +593,7 @@ public class NgSpiceRunner {
             if (tok[0].equals("device")) {
                 cols = new ArrayList<>(tok.length - 1);
                 for (int c = 1; c < tok.length; c++) {
-                    String name = tok[c].toLowerCase();
+                    String name = tok[c].toLowerCase(java.util.Locale.ROOT);
                     cols.add(name);
                     result.deviceOps.computeIfAbsent(name, k -> new LinkedHashMap<>());
                 }
@@ -494,7 +601,7 @@ public class NgSpiceRunner {
             }
             if (cols == null) continue;     // banner / chatter before any header
             if (tok[0].equals("model")) continue;   // model-name row is not numeric
-            String param = tok[0].toLowerCase();
+            String param = tok[0].toLowerCase(java.util.Locale.ROOT);
             for (int c = 0; c < cols.size() && c + 1 < tok.length; c++) {
                 try {
                     double v = Double.parseDouble(tok[c + 1]);
@@ -573,7 +680,7 @@ public class NgSpiceRunner {
         // We must iterate over ALL chunks, not just the first one.
         for (int i = 0; i < lines.length; i++) {
             String trimmed = lines[i].trim();
-            if (!trimmed.toLowerCase().startsWith("index")) continue;
+            if (!trimmed.toLowerCase(java.util.Locale.ROOT).startsWith("index")) continue;
 
             String[] headerToks = trimmed.split("\\s+");
             if (headerToks.length < 3) continue;
@@ -604,7 +711,7 @@ public class NgSpiceRunner {
                         result.acData.computeIfAbsent(freq, k -> new LinkedHashMap<>());
 
                 for (int col = 2; col < tok.length && col < headerToks.length; col++) {
-                    String hdr = headerToks[col].toLowerCase();
+                    String hdr = headerToks[col].toLowerCase(java.util.Locale.ROOT);
                     double mag = parseComplexMag(tok[col]);
                     if (Double.isNaN(mag)) continue;
                     // Capture v/i probe columns AND user-plot columns (any other
@@ -624,7 +731,7 @@ public class NgSpiceRunner {
                 if (!line.contains("=")) continue;
                 String[] parts = line.split("=", 2);
                 if (parts.length != 2) continue;
-                String key = parts[0].trim().toLowerCase();
+                String key = parts[0].trim().toLowerCase(java.util.Locale.ROOT);
                 if (!key.startsWith("v(") && !key.startsWith("i(")) continue;
                 String valStr = normaliseComplexRow(parts[1].trim());
                 double mag = parseComplexMag(valStr.split("\\s+")[0]);
@@ -669,10 +776,10 @@ public class NgSpiceRunner {
             String[] parts = line.split("=", 2);
             if (parts.length != 2) continue;
             String keyOriginal = parts[0].trim();
-            String keyLower    = keyOriginal.toLowerCase();
+            String keyLower    = keyOriginal.toLowerCase(java.util.Locale.ROOT);
             String valStr      = parts[1].trim();
             if (keyLower.startsWith("v(") || keyLower.startsWith("i(")) continue;
-            if (!isUserPrintKey(keyOriginal)) continue;
+            if (!isUserPrintKey(keyOriginal) || isResourceSummary(keyOriginal, valStr)) continue;
             // First token of the value side must be a parseable number.
             String[] valToks = valStr.split("\\s+");
             if (valToks.length == 0) continue;
@@ -708,7 +815,7 @@ public class NgSpiceRunner {
         // We must scan ALL chunks, not just stop after the first one.
         for (int i = 0; i < lines.length; i++) {
             String trimmed = lines[i].trim();
-            if (!trimmed.toLowerCase().startsWith("index")) continue;
+            if (!trimmed.toLowerCase(java.util.Locale.ROOT).startsWith("index")) continue;
 
             String[] headerToks = trimmed.split("\\s+");
             if (headerToks.length < 3) continue;
@@ -740,7 +847,7 @@ public class NgSpiceRunner {
                         result.tranData.computeIfAbsent(time, k -> new LinkedHashMap<>());
 
                 for (int col = 2; col < tok.length && col < headerToks.length; col++) {
-                    String hdr = headerToks[col].toLowerCase();
+                    String hdr = headerToks[col].toLowerCase(java.util.Locale.ROOT);
                     try {
                         double val = Double.parseDouble(tok[col]);
                         // Capture v/i probe columns AND any user-plot column
@@ -759,7 +866,7 @@ public class NgSpiceRunner {
                 if (!line.contains("=")) continue;
                 String[] parts = line.split("=", 2);
                 if (parts.length != 2) continue;
-                String key = parts[0].trim().toLowerCase();
+                String key = parts[0].trim().toLowerCase(java.util.Locale.ROOT);
                 if (!key.startsWith("v(") && !key.startsWith("i(")) continue;
                 try {
                     double val = Double.parseDouble(parts[1].trim());
@@ -804,7 +911,7 @@ public class NgSpiceRunner {
         // — same tabular shape as AC output, all values real.
         for (int i = 0; i < lines.length; i++) {
             String trimmed = lines[i].trim();
-            if (!trimmed.toLowerCase().startsWith("index")) continue;
+            if (!trimmed.toLowerCase(java.util.Locale.ROOT).startsWith("index")) continue;
 
             String[] headerToks = trimmed.split("\\s+");
             if (headerToks.length < 3) continue;
@@ -832,7 +939,7 @@ public class NgSpiceRunner {
                         result.noiseData.computeIfAbsent(freq, k -> new LinkedHashMap<>());
 
                 for (int col = 2; col < tok.length && col < headerToks.length; col++) {
-                    String hdr = headerToks[col].toLowerCase();
+                    String hdr = headerToks[col].toLowerCase(java.util.Locale.ROOT);
                     try {
                         rowMap.put(hdr, Double.parseDouble(tok[col]));
                     } catch (NumberFormatException ignored) {}
@@ -871,11 +978,11 @@ public class NgSpiceRunner {
         // fallback for tabular non-time non-frequency output.
         for (int i = 0; i < lines.length; i++) {
             String trimmed = lines[i].trim();
-            if (!trimmed.toLowerCase().startsWith("index")) continue;
+            if (!trimmed.toLowerCase(java.util.Locale.ROOT).startsWith("index")) continue;
 
             String[] headerToks = trimmed.split("\\s+");
             if (headerToks.length < 3) continue;
-            String secondColLower = headerToks[1].toLowerCase();
+            String secondColLower = headerToks[1].toLowerCase(java.util.Locale.ROOT);
             if (secondColLower.equals("time") || secondColLower.equals("frequency")) continue;
 
             // Skip optional dashed separator
@@ -901,7 +1008,7 @@ public class NgSpiceRunner {
                         result.dcData.computeIfAbsent(sweepVal, k -> new LinkedHashMap<>());
 
                 for (int col = 2; col < tok.length && col < headerToks.length; col++) {
-                    String hdr = headerToks[col].toLowerCase();
+                    String hdr = headerToks[col].toLowerCase(java.util.Locale.ROOT);
                     try {
                         double val = Double.parseDouble(tok[col]);
                         rowMap.put(hdr, val);
@@ -1222,7 +1329,7 @@ public class NgSpiceRunner {
         double base;
         try { base = Double.parseDouble(s.substring(0, i)); }
         catch (NumberFormatException e) { return null; }
-        String suffix = s.substring(i).toLowerCase();
+        String suffix = s.substring(i).toLowerCase(java.util.Locale.ROOT);
         double scale = 1.0;
         if (suffix.startsWith("meg")) scale = 1e6;
         else if (suffix.startsWith("mil")) scale = 25.4e-6;
@@ -1259,6 +1366,89 @@ public class NgSpiceRunner {
         }
     }
 
+    /**
+     * The ngspice to run, per {@code ngspice.executable} in the config:
+     * {@code bundled} (the default) unpacks the copy inside the mod and falls
+     * back to PATH where the mod has none for this platform; {@code system}
+     * looks on PATH; anything else is the path of an ngspice executable.
+     * Throws with a message for the player when there is nothing to run.
+     * Logs the choice the first time and whenever it changes.
+     */
+    private static synchronized Launcher launcher() throws IOException {
+        Launcher chosen = chooseLauncher();
+        if (!chosen.equals(loggedLauncher)) {
+            loggedLauncher = chosen;
+            LOG.info("CircuitSim runs {}: {}", chosen.origin(), chosen.executable());
+        }
+        return chosen;
+    }
+
+    private static synchronized Launcher chooseLauncher() throws IOException {
+        String choice = CircuitSimConfig.ngspiceExecutable();
+        if (choice.equalsIgnoreCase("bundled")) {
+            IOException unpackError = null;
+            try {
+                NgSpiceBundle.Install install = NgSpiceBundle.install();
+                if (install != null) {
+                    return new Launcher(install.executable().toString(), install.envSet(), install.envRemove(),
+                            "the ngspice bundled with the mod (" + install.platform() + ")");
+                }
+            } catch (IOException e) {
+                unpackError = e;
+                LOG.error("Couldn't unpack the bundled ngspice", e);
+            }
+            String platform = NgSpiceBundle.platform();
+            if (platform == null) {
+                platform = System.getProperty("os.name") + " " + System.getProperty("os.arch");
+            }
+            Launcher system = findSystemLauncher();
+            if (system != null) {
+                return new Launcher(system.executable(), system.envSet(), system.envRemove(),
+                        unpackError != null
+                                ? "ngspice from PATH, because the bundled one couldn't be unpacked"
+                                : "ngspice from PATH, because this build has no ngspice for " + platform);
+            }
+            if (unpackError != null) {
+                throw new IOException("Couldn't unpack the ngspice bundled with CircuitSim: "
+                        + unpackError.getMessage() + ". Install ngspice on PATH, or set "
+                        + "ngspice.executable in config/circuitsim-common.toml to its full path.", unpackError);
+            }
+            throw new IOException("ngspice was not found. This CircuitSim build has no ngspice for "
+                    + platform + ", so install ngspice and put it on PATH, or set ngspice.executable in "
+                    + "config/circuitsim-common.toml to its full path.");
+        }
+        if (choice.equalsIgnoreCase("system")) {
+            Launcher system = findSystemLauncher();
+            if (system != null) return system;
+            throw new IOException("ngspice was not found on PATH (config/circuitsim-common.toml sets "
+                    + "ngspice.executable = \"system\"). Install ngspice, or set it back to \"bundled\".");
+        }
+        Path exe;
+        try {
+            exe = Paths.get(choice);
+        } catch (InvalidPathException e) {
+            exe = null;
+        }
+        if (exe == null || !Files.isRegularFile(exe)) {
+            throw new IOException("ngspice.executable in config/circuitsim-common.toml is \"" + choice
+                    + "\", which isn't a file. Use \"bundled\", \"system\" or the full path of ngspice.");
+        }
+        return new Launcher(exe.toAbsolutePath().toString(), Map.of(), List.of(),
+                "the ngspice set in config/circuitsim-common.toml");
+    }
+
+    private static synchronized Launcher findSystemLauncher() {
+        if (systemLauncher == null) {
+            String exe = resolveExecutable();
+            if (exe != null) systemLauncher = new Launcher(exe, Map.of(), List.of(), "ngspice from PATH");
+        }
+        return systemLauncher;
+    }
+
+    private static synchronized void forgetSystemLauncher() {
+        systemLauncher = null;
+    }
+
     private static String resolveExecutable() {
         for (String candidate : CANDIDATES) {
             try {
@@ -1291,7 +1481,7 @@ public class NgSpiceRunner {
         if (pathEnv == null) return name;
         // Windows PATH lookup appends .exe to bare names; try that first and
         // the plain name second so the same code works on unix.
-        String[] exts = name.toLowerCase().endsWith(".exe")
+        String[] exts = name.toLowerCase(java.util.Locale.ROOT).endsWith(".exe")
                 ? new String[]{""} : new String[]{".exe", ""};
         for (String dir : pathEnv.split(java.io.File.pathSeparator)) {
             if (dir.isBlank()) continue;

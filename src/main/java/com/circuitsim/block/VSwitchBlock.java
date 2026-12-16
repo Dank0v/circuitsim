@@ -62,8 +62,7 @@ public class VSwitchBlock extends Block implements EntityBlock {
     public InteractionResult use(BlockState state, Level level, BlockPos pos, Player player,
                                   InteractionHand hand, BlockHitResult hit) {
         if (level.isClientSide) {
-            net.minecraft.client.Minecraft.getInstance().setScreen(
-                    new com.circuitsim.screen.VSwitchEditScreen(pos));
+            com.circuitsim.client.ClientHooks.openVSwitchScreen(pos);
         }
         return InteractionResult.SUCCESS;
     }

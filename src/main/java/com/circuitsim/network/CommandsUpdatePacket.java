@@ -26,7 +26,7 @@ public class CommandsUpdatePacket {
 
     public CommandsUpdatePacket(FriendlyByteBuf buf) {
         this.pos      = buf.readBlockPos();
-        this.commands = buf.readUtf(MAX_LEN);
+        this.commands = NetText.lines(buf.readUtf(MAX_LEN));
     }
 
     public void encode(FriendlyByteBuf buf) {
@@ -43,6 +43,7 @@ public class CommandsUpdatePacket {
         if (player == null) return;
         Level level = player.level();
         if (!level.isLoaded(pos)) return;
+        if (!PacketGuard.mayEdit(player, pos)) return;
         BlockEntity be = level.getBlockEntity(pos);
         if (be instanceof ComponentBlockEntity cbe) {
             cbe.setCommands(commands);

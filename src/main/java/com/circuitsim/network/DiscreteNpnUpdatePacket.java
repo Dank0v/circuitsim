@@ -30,7 +30,7 @@ public class DiscreteNpnUpdatePacket {
 
     public DiscreteNpnUpdatePacket(FriendlyByteBuf buf) {
         this.pos             = buf.readBlockPos();
-        this.modelName       = buf.readUtf(64);
+        this.modelName = NetText.line(buf.readUtf(64));
         this.componentNumber = buf.readInt();
     }
 
@@ -49,6 +49,7 @@ public class DiscreteNpnUpdatePacket {
         if (player == null) return;
         Level level = player.level();
         if (!level.isLoaded(pos)) return;
+        if (!PacketGuard.mayEdit(player, pos)) return;
 
         BlockState state = level.getBlockState(pos);
         if (!(state.getBlock() instanceof DiscreteNpnBlock)) return;

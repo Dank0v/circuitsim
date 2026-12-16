@@ -60,8 +60,7 @@ public class DiscreteNpnBlock extends Block implements EntityBlock {
     public InteractionResult use(BlockState state, Level level, BlockPos pos, Player player,
                                   InteractionHand hand, BlockHitResult hit) {
         if (level.isClientSide) {
-            net.minecraft.client.Minecraft.getInstance().setScreen(
-                    new com.circuitsim.screen.DiscreteNpnEditScreen(pos));
+            com.circuitsim.client.ClientHooks.openDiscreteNpnScreen(pos);
         }
         return InteractionResult.SUCCESS;
     }

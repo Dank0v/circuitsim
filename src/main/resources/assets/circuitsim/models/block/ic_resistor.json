@@ -1,8 +1,0 @@
-{
-    "parent": "minecraft:block/orientable",
-    "textures": {
-        "top":   "circuitsim:block/ic_resistor",
-        "side":  "circuitsim:block/ic_resistor_side",
-        "front": "circuitsim:block/ic_resistor_front"
-    }
-}

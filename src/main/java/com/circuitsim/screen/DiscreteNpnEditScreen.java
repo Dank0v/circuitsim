@@ -36,7 +36,7 @@ public class DiscreteNpnEditScreen extends Screen {
     private static final int Y_NUMBER_LABEL = 76;
     private static final int Y_NUMBER_FIELD = 90;
 
-    private static final String HINT = "e.g. Q2N3904, BC547";
+    private static final String HINT = "generic NPN, or e.g. Q2N3904";
 
     public DiscreteNpnEditScreen(BlockPos pos) {
         super(Component.literal("Discrete NPN"));

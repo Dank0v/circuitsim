@@ -47,6 +47,7 @@ public class MeasSignalsRequestPacket {
         if (player == null) return;
         Level level = player.level();
         if (!level.isLoaded(pos)) return;
+        if (!PacketGuard.mayUse(player, pos)) return;
 
         CircuitExtractor.ExtractionResult ex = CircuitExtractor.extract(level, pos);
         if (!ex.success) {

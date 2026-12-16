@@ -57,17 +57,17 @@ public class TransmissionLineUpdatePacket {
 
     public TransmissionLineUpdatePacket(FriendlyByteBuf buf) {
         this.pos             = buf.readBlockPos();
-        this.mode            = buf.readUtf(16);
+        this.mode = NetText.line(buf.readUtf(16));
         this.p1              = buf.readDouble();
-        this.e1              = buf.readUtf(64);
+        this.e1 = NetText.line(buf.readUtf(64));
         this.p2              = buf.readDouble();
-        this.e2              = buf.readUtf(64);
+        this.e2 = NetText.line(buf.readUtf(64));
         this.p3              = buf.readDouble();
-        this.e3              = buf.readUtf(64);
+        this.e3 = NetText.line(buf.readUtf(64));
         this.p4              = buf.readDouble();
-        this.e4              = buf.readUtf(64);
+        this.e4 = NetText.line(buf.readUtf(64));
         this.p5              = buf.readDouble();
-        this.e5              = buf.readUtf(64);
+        this.e5 = NetText.line(buf.readUtf(64));
         this.componentNumber = buf.readVarInt();
     }
 
@@ -96,6 +96,7 @@ public class TransmissionLineUpdatePacket {
         if (player == null) return;
         Level level = player.level();
         if (!level.isLoaded(pos)) return;
+        if (!PacketGuard.mayEdit(player, pos)) return;
 
         BlockState state = level.getBlockState(pos);
         if (!(state.getBlock() instanceof TransmissionLineBlock)) return;

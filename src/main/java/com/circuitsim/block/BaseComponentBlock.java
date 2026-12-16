@@ -1,7 +1,6 @@
 package com.circuitsim.block;
 
 import com.circuitsim.blockentity.ComponentBlockEntity;
-import com.circuitsim.client.ClientSetup;
 import com.circuitsim.screen.ComponentEditMenu;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -59,7 +58,7 @@ public class BaseComponentBlock extends Block implements EntityBlock {
     public InteractionResult use(BlockState state, Level level, BlockPos pos, Player player,
                                   InteractionHand hand, BlockHitResult hit) {
         if (level.isClientSide) {
-            ClientSetup.setLastInteractedPos(pos);
+            com.circuitsim.client.ClientHooks.setLastInteractedPos(pos);
             return InteractionResult.SUCCESS;
         }
         BlockEntity be = level.getBlockEntity(pos);

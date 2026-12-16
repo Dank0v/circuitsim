@@ -1,13 +1,17 @@
 package com.circuitsim.network;
 
+import com.circuitsim.simulation.SiFormat;
 import com.circuitsim.block.*;
 import com.circuitsim.blockentity.ComponentBlockEntity;
-import com.circuitsim.screen.ComponentEditScreen;
+import com.circuitsim.simulation.BuiltinModels;
 import com.circuitsim.simulation.CircuitExtractor;
 import com.circuitsim.simulation.CircuitLinter;
 import com.circuitsim.simulation.NetlistBuilder;
 import com.circuitsim.simulation.NgSpiceRunner;
 import com.circuitsim.simulation.ParametricResultCache;
+import com.circuitsim.simulation.SiFormat;
+import com.circuitsim.simulation.LibraryPaths;
+import com.circuitsim.simulation.SimulationRun;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
@@ -227,44 +231,44 @@ public class SimulatePacket {
 
     public SimulatePacket(FriendlyByteBuf buf) {
         this.pos = buf.readBlockPos();
-        this.analysis = buf.readUtf(8);
+        this.analysis = NetText.line(buf.readUtf(8));
         this.fStart = buf.readDouble();
         this.fStop = buf.readDouble();
         this.ptsPerDec = buf.readInt();
-        this.pdkName = buf.readUtf(32);
-        this.pdkLibPath = buf.readUtf(4096);
-        this.pdkLibPaths = buf.readUtf(8192);
-        this.ngBehavior = buf.readUtf(8);
-        this.rawParam1 = buf.readUtf(32);
-        this.rawParam2 = buf.readUtf(32);
-        this.rawParam3 = buf.readUtf(32);
-        this.simTemp = buf.readUtf(64);
-        this.dcSource1 = buf.readUtf(32);
-        this.dcStart1  = buf.readUtf(32);
-        this.dcStop1   = buf.readUtf(32);
-        this.dcStep1   = buf.readUtf(32);
+        this.pdkName = NetText.line(buf.readUtf(32));
+        this.pdkLibPath = NetText.lines(buf.readUtf(4096));
+        this.pdkLibPaths = NetText.lines(buf.readUtf(8192));
+        this.ngBehavior = NetText.line(buf.readUtf(8));
+        this.rawParam1 = NetText.line(buf.readUtf(32));
+        this.rawParam2 = NetText.line(buf.readUtf(32));
+        this.rawParam3 = NetText.line(buf.readUtf(32));
+        this.simTemp = NetText.line(buf.readUtf(64));
+        this.dcSource1 = NetText.line(buf.readUtf(32));
+        this.dcStart1 = NetText.line(buf.readUtf(32));
+        this.dcStop1 = NetText.line(buf.readUtf(32));
+        this.dcStep1 = NetText.line(buf.readUtf(32));
         this.dc2D      = buf.readBoolean();
-        this.dcSource2 = buf.readUtf(32);
-        this.dcStart2  = buf.readUtf(32);
-        this.dcStop2   = buf.readUtf(32);
-        this.dcStep2   = buf.readUtf(32);
-        this.noiseOut    = buf.readUtf(64);
-        this.noiseRef    = buf.readUtf(64);
-        this.noiseSrc    = buf.readUtf(32);
-        this.noiseSweep  = buf.readUtf(8);
-        this.noisePts    = buf.readUtf(16);
-        this.noiseFstart = buf.readUtf(32);
-        this.noiseFstop  = buf.readUtf(32);
-        this.noisePtsSum = buf.readUtf(16);
-        this.acParam1   = buf.readUtf(32);
-        this.acParam2   = buf.readUtf(32);
-        this.acParam3   = buf.readUtf(32);
-        this.tranParam1 = buf.readUtf(32);
-        this.tranParam2 = buf.readUtf(32);
-        this.tranParam3 = buf.readUtf(32);
+        this.dcSource2 = NetText.line(buf.readUtf(32));
+        this.dcStart2 = NetText.line(buf.readUtf(32));
+        this.dcStop2 = NetText.line(buf.readUtf(32));
+        this.dcStep2 = NetText.line(buf.readUtf(32));
+        this.noiseOut = NetText.line(buf.readUtf(64));
+        this.noiseRef = NetText.line(buf.readUtf(64));
+        this.noiseSrc = NetText.line(buf.readUtf(32));
+        this.noiseSweep = NetText.line(buf.readUtf(8));
+        this.noisePts = NetText.line(buf.readUtf(16));
+        this.noiseFstart = NetText.line(buf.readUtf(32));
+        this.noiseFstop = NetText.line(buf.readUtf(32));
+        this.noisePtsSum = NetText.line(buf.readUtf(16));
+        this.acParam1 = NetText.line(buf.readUtf(32));
+        this.acParam2 = NetText.line(buf.readUtf(32));
+        this.acParam3 = NetText.line(buf.readUtf(32));
+        this.tranParam1 = NetText.line(buf.readUtf(32));
+        this.tranParam2 = NetText.line(buf.readUtf(32));
+        this.tranParam3 = NetText.line(buf.readUtf(32));
         this.viewNetlistOnly = buf.readBoolean();
-        this.mcRuns = buf.readUtf(16);
-        this.mcSeed = buf.readUtf(32);
+        this.mcRuns = NetText.line(buf.readUtf(16));
+        this.mcSeed = NetText.line(buf.readUtf(32));
     }
 
     /** Marks this packet as a netlist-view request (build the deck, don't run it). */
@@ -331,11 +335,30 @@ public class SimulatePacket {
         if (player == null) return;
         Level level = player.level();
         if (!level.isLoaded(pos)) return;
+        if (!PacketGuard.mayUse(player, pos)) return;
 
-        // Persist PDK settings in the simulate block entity
+        // Players without full access include libraries only from the libs
+        // folder: refuse before anything reads the files they name.
+        final boolean fullAccess = PacketGuard.hasFullAccess(player);
+        if (!fullAccess) {
+            String why = LibraryPaths.checkSettings(pdkLibPath, pdkLibPaths, ngBehavior);
+            if (why != null) {
+                msg(player, why, ChatFormatting.RED);
+                return;
+            }
+        }
+        // One simulation per player at a time.
+        if (!viewNetlistOnly && SimulationRun.active(player.getUUID()) != null) {
+            sendChatComponent(player, alreadyRunningMessage());
+            return;
+        }
+
+        // Persist PDK settings in the simulate block entity — only for a player
+        // who may change it (an adventure-mode player still gets to simulate,
+        // with these settings, but leaves the block as it was).
         net.minecraft.world.level.block.entity.BlockEntity simBe =
             level.getBlockEntity(pos);
-        if (simBe instanceof ComponentBlockEntity simCbe) {
+        if (simBe instanceof ComponentBlockEntity simCbe && PacketGuard.mayEdit(player, pos)) {
             simCbe.setPdkName(pdkName);
             simCbe.setPdkLibPath(pdkLibPath);
             simCbe.setPdkLibPaths(pdkLibPaths);
@@ -431,12 +454,43 @@ public class SimulatePacket {
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
         );
 
+        SimulationRun run = SimulationRun.begin(player.getUUID(), !fullAccess);
+        if (run == null) {
+            sendChatComponent(player, alreadyRunningMessage());
+            return;
+        }
         Thread worker = new Thread(
-            () -> runSimulationOffThread(player, server, extraction, timestamp),
+            () -> run.execute(() -> runSimulationOffThread(player, server, extraction, timestamp)),
             "CircuitSim-Sim"
         );
         worker.setDaemon(true);
-        worker.start();
+        try {
+            worker.start();
+        } catch (RuntimeException | Error e) {
+            run.finish();
+            throw e;
+        }
+        // A quick run is done before this fires; a long one offers a way out.
+        run.ifStillRunningAfter(3000, () -> sendChatComponent(player,
+                Component.literal("Still simulating... ").withStyle(ChatFormatting.GRAY)
+                        .append(cancelLink())));
+    }
+
+    /** "[Cancel]", which runs {@code /circuitsim cancel} when clicked. */
+    static Component cancelLink() {
+        return Component.literal("[Cancel]").withStyle(Style.EMPTY
+                .withColor(ChatFormatting.RED)
+                .withUnderlined(true)
+                .withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/circuitsim cancel"))
+                .withHoverEvent(new HoverEvent(
+                        HoverEvent.Action.SHOW_TEXT,
+                        Component.literal("Stop the simulation"))));
+    }
+
+    static Component alreadyRunningMessage() {
+        return Component.literal("Your previous simulation is still running. ")
+                .withStyle(ChatFormatting.YELLOW)
+                .append(cancelLink());
     }
 
     /**
@@ -464,7 +518,7 @@ public class SimulatePacket {
                         extraction, applied.sweepParam.varName, first);
                 lines.add("* (sweep '" + applied.sweepParam.varName
                         + "' shown at its first value, "
-                        + ComponentEditScreen.formatValue(first) + ")");
+                        + SiFormat.value(first) + ")");
             }
         } else if (!checkAllVariablesDefined(player, extraction,
                 Collections.emptySet())) {
@@ -475,7 +529,7 @@ public class SimulatePacket {
         double tempC = tempValues.isEmpty() ? 27.0 : tempValues.get(0);
         if (tempValues.size() > 1) {
             lines.add("* (temperature sweep: deck shown at "
-                    + ComponentEditScreen.formatValue(tempC) + "C)");
+                    + SiFormat.value(tempC) + "C)");
         }
 
         switch (analysis) {
@@ -492,9 +546,9 @@ public class SimulatePacket {
             case "DC" -> {
                 double start1, stop1, step1;
                 try {
-                    start1 = ComponentEditScreen.parseSI(dcStart1);
-                    stop1  = ComponentEditScreen.parseSI(dcStop1);
-                    step1  = ComponentEditScreen.parseSI(dcStep1);
+                    start1 = SiFormat.parse(dcStart1);
+                    stop1  = SiFormat.parse(dcStop1);
+                    step1  = SiFormat.parse(dcStep1);
                 } catch (NumberFormatException nfe) {
                     msg(player, "DC range fields must parse as numbers.", ChatFormatting.RED);
                     return;
@@ -508,7 +562,7 @@ public class SimulatePacket {
                     // The 2D outer loop runs in Java (one inner deck per
                     // outer value); show the deck for the outer start value.
                     double start2;
-                    try { start2 = ComponentEditScreen.parseSI(dcStart2); }
+                    try { start2 = SiFormat.parse(dcStart2); }
                     catch (NumberFormatException nfe) { start2 = 0; }
                     ex = overrideSourceDc(extraction, dcSource2.trim(), start2);
                     if (ex == null) {
@@ -519,7 +573,7 @@ public class SimulatePacket {
                     }
                     lines.add("* (2D sweep runs one deck per outer value; shown with "
                             + dcSource2.trim() + "="
-                            + ComponentEditScreen.formatValue(start2) + ")");
+                            + SiFormat.value(start2) + ")");
                 }
                 appendDeck(lines, NetlistBuilder.buildDcNetlist(
                         ex.components, effectiveProbes(ex), ex.currentProbes,
@@ -555,8 +609,8 @@ public class SimulatePacket {
                 if (pts < 1) pts = 1;
                 double fstart, fstop;
                 try {
-                    fstart = ComponentEditScreen.parseSI(noiseFstart.trim());
-                    fstop  = ComponentEditScreen.parseSI(noiseFstop.trim());
+                    fstart = SiFormat.parse(noiseFstart.trim());
+                    fstop  = SiFormat.parse(noiseFstop.trim());
                 } catch (NumberFormatException e) {
                     fstart = 1;
                     fstop  = 1e6;
@@ -607,8 +661,7 @@ public class SimulatePacket {
                     extraction.userCommands, extraction.userPlots), tempC);
         }
 
-        ModMessages.sendToPlayer(player,
-                new SimulationOutputPacket("Netlist (" + analysis + ")", lines));
+        new SimulationOutputPacket("Netlist (" + analysis + ")", lines).sendTo(player);
     }
 
     /** Runs the standard post-processing on {@code deck} and appends its lines. */
@@ -708,7 +761,7 @@ public class SimulatePacket {
                 double tempC = tempValues.isEmpty() ? 27.0 : tempValues.get(0);
                 if (tempValues.size() > 1) {
                     msg(player, "Monte Carlo runs at a single temperature; using "
-                            + ComponentEditScreen.formatValue(tempC) + "C.", ChatFormatting.YELLOW);
+                            + SiFormat.value(tempC) + "C.", ChatFormatting.YELLOW);
                 }
                 runMonteCarlo(player, extraction, mcN, tempC, bookLines);
                 return;
@@ -752,7 +805,7 @@ public class SimulatePacket {
                 if (tempValues.size() > 1) {
                     msg(player,
                         "Noise analysis runs at a single temperature; using "
-                            + ComponentEditScreen.formatValue(tempC) + "C.",
+                            + SiFormat.value(tempC) + "C.",
                         ChatFormatting.YELLOW);
                 }
                 runNoiseSimulation(player, extraction, bookLines, tempC);
@@ -763,7 +816,7 @@ public class SimulatePacket {
                 double tempC = tempValues.isEmpty() ? 27.0 : tempValues.get(0);
                 if (tempValues.size() > 1) {
                     msg(player, "Stability analysis runs at a single temperature; using "
-                            + ComponentEditScreen.formatValue(tempC) + "C.", ChatFormatting.YELLOW);
+                            + SiFormat.value(tempC) + "C.", ChatFormatting.YELLOW);
                 }
                 runStbSimulation(player, extraction, bookLines, tempC);
             } else if (tempValues.size() > 1 && "OP".equals(analysis)) {
@@ -797,7 +850,10 @@ public class SimulatePacket {
 
             // Results are delivered via chat (values + clickable graph / output
             // viewer links); no physical result book is produced.
+        } catch (SimulationRun.Cancelled c) {
+            msg(player, "Simulation cancelled.", ChatFormatting.YELLOW);
         } catch (Throwable t) {
+            com.circuitsim.CircuitSimMod.LOGGER.error("CircuitSim simulation crashed", t);
             String detail = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
             msg(player, "Simulation crashed: " + detail, ChatFormatting.RED);
         }
@@ -953,7 +1009,7 @@ public class SimulatePacket {
         int stride = Math.max(1, freqAxis.size() / 5);
         for (int i = 0; i < freqAxis.size(); i += stride) {
             double f = freqAxis.get(i);
-            String fLbl = ComponentEditScreen.formatValue(f) + "Hz";
+            String fLbl = SiFormat.value(f) + "Hz";
             msg(player, "  f=" + fLbl, ChatFormatting.YELLOW);
             bookLines.add("  f=" + fLbl);
             Map<String, Double> vals = result.acData.get(f);
@@ -965,7 +1021,7 @@ public class SimulatePacket {
                     probe.label +
                     "]: " +
                     (mag != null
-                        ? ComponentEditScreen.formatValue(mag) + " V"
+                        ? SiFormat.value(mag) + " V"
                         : "N/A");
                 msg(player, line, ChatFormatting.AQUA);
                 bookLines.add(line);
@@ -1140,7 +1196,7 @@ public class SimulatePacket {
 
         msg(player, "--- Stability (loop gain, " + freqAxis.size() + " pts) ---", ChatFormatting.GREEN);
         bookLines.add("=== Stability (.STB) ===");
-        stbLine(player, bookLines, "DC loop gain", ComponentEditScreen.formatValue(dcGain) + " dB");
+        stbLine(player, bookLines, "DC loop gain", SiFormat.value(dcGain) + " dB");
         // True gain-bandwidth product = DC loop gain (linear) × −3 dB bandwidth.
         // Distinct from the unity-gain crossover below (they coincide only for a
         // dominant single pole).
@@ -1148,21 +1204,21 @@ public class SimulatePacket {
         if (f3dbCross != null) {
             double f3db = f3dbCross[0];
             double gbw  = Math.pow(10.0, dcGain / 20.0) * f3db;
-            stbLine(player, bookLines, "−3 dB bandwidth", ComponentEditScreen.formatValue(f3db) + " Hz");
-            stbLine(player, bookLines, "Gain·BW product", ComponentEditScreen.formatValue(gbw) + " Hz");
+            stbLine(player, bookLines, "−3 dB bandwidth", SiFormat.value(f3db) + " Hz");
+            stbLine(player, bookLines, "Gain·BW product", SiFormat.value(gbw) + " Hz");
         }
         if (cross != null) {
             double fc = cross[0], phAtFc = interp(freqAxis, phaseDeg, fc, true);
             double pm = 180.0 + phAtFc;
-            stbLine(player, bookLines, "Unity-gain freq", ComponentEditScreen.formatValue(fc) + " Hz");
-            stbLine(player, bookLines, "Phase margin", ComponentEditScreen.formatValue(pm) + "°");
+            stbLine(player, bookLines, "Unity-gain freq", SiFormat.value(fc) + " Hz");
+            stbLine(player, bookLines, "Phase margin", SiFormat.value(pm) + "°");
         } else {
             stbLine(player, bookLines, "Unity-gain freq", "not crossed in sweep");
         }
         if (pi180 != null) {
             double f180 = pi180[0], gAt180 = interp(freqAxis, gainDb, f180, true);
-            stbLine(player, bookLines, "−180° freq", ComponentEditScreen.formatValue(f180) + " Hz");
-            stbLine(player, bookLines, "Gain margin", ComponentEditScreen.formatValue(-gAt180) + " dB");
+            stbLine(player, bookLines, "−180° freq", SiFormat.value(f180) + " Hz");
+            stbLine(player, bookLines, "Gain margin", SiFormat.value(-gAt180) + " dB");
         } else {
             stbLine(player, bookLines, "Gain margin", "phase stays above −180°");
         }
@@ -1324,8 +1380,8 @@ public class SimulatePacket {
         if (pts < 1) pts = 1;
         double fstart, fstop;
         try {
-            fstart = ComponentEditScreen.parseSI(noiseFstart.trim());
-            fstop  = ComponentEditScreen.parseSI(noiseFstop.trim());
+            fstart = SiFormat.parse(noiseFstart.trim());
+            fstop  = SiFormat.parse(noiseFstop.trim());
         } catch (NumberFormatException e) {
             msg(player, "Noise Fstart/Fstop must parse as frequencies.", ChatFormatting.RED);
             return;
@@ -1397,13 +1453,13 @@ public class SimulatePacket {
         String inUnit  = srcPrefix == 'I' ? "A" : "V";
         if (onTotal != null) {
             String line = "  onoise_total = "
-                    + ComponentEditScreen.formatValue(onTotal) + "V rms (" + fstartStopLabel(fstart, fstop) + ")";
+                    + SiFormat.value(onTotal) + "V rms (" + fstartStopLabel(fstart, fstop) + ")";
             msg(player, line, ChatFormatting.AQUA);
             bookLines.add(line);
         }
         if (inTotal != null) {
             String line = "  inoise_total = "
-                    + ComponentEditScreen.formatValue(inTotal) + inUnit + " rms (referred to " + src + ")";
+                    + SiFormat.value(inTotal) + inUnit + " rms (referred to " + src + ")";
             msg(player, line, ChatFormatting.AQUA);
             bookLines.add(line);
         }
@@ -1448,8 +1504,8 @@ public class SimulatePacket {
     }
 
     private static String fstartStopLabel(double fstart, double fstop) {
-        return ComponentEditScreen.formatValue(fstart) + "Hz - "
-                + ComponentEditScreen.formatValue(fstop) + "Hz";
+        return SiFormat.value(fstart) + "Hz - "
+                + SiFormat.value(fstop) + "Hz";
     }
 
     // -------------------------------------------------------------------------
@@ -1466,9 +1522,9 @@ public class SimulatePacket {
         // start/stop/step are three independent SI strings on this path.
         double start1, stop1, step1;
         try {
-            start1 = ComponentEditScreen.parseSI(dcStart1);
-            stop1  = ComponentEditScreen.parseSI(dcStop1);
-            step1  = ComponentEditScreen.parseSI(dcStep1);
+            start1 = SiFormat.parse(dcStart1);
+            stop1  = SiFormat.parse(dcStop1);
+            step1  = SiFormat.parse(dcStep1);
         } catch (NumberFormatException nfe) {
             msg(player, "DC range fields must parse as numbers.", ChatFormatting.RED);
             return;
@@ -1485,9 +1541,9 @@ public class SimulatePacket {
         double start2 = 0, stop2 = 0, step2 = 1;
         if (dc2D) {
             try {
-                start2 = ComponentEditScreen.parseSI(dcStart2);
-                stop2  = ComponentEditScreen.parseSI(dcStop2);
-                step2  = ComponentEditScreen.parseSI(dcStep2);
+                start2 = SiFormat.parse(dcStart2);
+                stop2  = SiFormat.parse(dcStop2);
+                step2  = SiFormat.parse(dcStep2);
             } catch (NumberFormatException nfe) {
                 msg(player, "DC outer range fields must parse as numbers.", ChatFormatting.RED);
                 return;
@@ -1533,7 +1589,7 @@ public class SimulatePacket {
         }
         DcAccum acc = new DcAccum();
         for (double v2 : outerSteps) {
-            String subHdr = "--- " + dcSource2.trim() + "=" + ComponentEditScreen.formatValue(v2) + " ---";
+            String subHdr = "--- " + dcSource2.trim() + "=" + SiFormat.value(v2) + " ---";
             msg(player, subHdr, ChatFormatting.YELLOW);
             bookLines.add(subHdr);
             CircuitExtractor.ExtractionResult overridden =
@@ -1544,7 +1600,7 @@ public class SimulatePacket {
                         ChatFormatting.RED);
                 return;
             }
-            String suffix = "@" + dcSource2.trim() + "=" + ComponentEditScreen.formatValue(v2);
+            String suffix = "@" + dcSource2.trim() + "=" + SiFormat.value(v2);
             runDcInner(player, overridden, effectiveProbes,
                     dcSource1.trim(), start1, stop1, step1,
                     suffix, tempC, bookLines, acc);
@@ -1635,7 +1691,7 @@ public class SimulatePacket {
 
         for (NetlistBuilder.ProbeInfo probe : plotted(effectiveProbes)) {
             List<Double> ys = new ArrayList<>();
-            String key = "v(" + probe.netName.toLowerCase() + ")";
+            String key = "v(" + probe.netName.toLowerCase(java.util.Locale.ROOT) + ")";
             for (double x : sweepAxis) {
                 Map<String, Double> row = result.dcData.get(x);
                 Double y = row != null ? row.get(key) : null;
@@ -1658,7 +1714,7 @@ public class SimulatePacket {
             List<Double> ys = new ArrayList<>();
             for (double x : sweepAxis) {
                 Map<String, Double> row = result.dcData.get(x);
-                Double y = row != null ? row.get(plot.name.toLowerCase()) : null;
+                Double y = row != null ? row.get(plot.name.toLowerCase(java.util.Locale.ROOT)) : null;
                 ys.add(y != null ? y : 0.0);
             }
             acc.voltData.put(plot.label + seriesSuffix, ys);
@@ -1790,7 +1846,7 @@ public class SimulatePacket {
         int stride = Math.max(1, timeAxis.size() / 5);
         for (int i = 0; i < timeAxis.size(); i += stride) {
             double t = timeAxis.get(i);
-            String tLbl = ComponentEditScreen.formatValue(t) + "s";
+            String tLbl = SiFormat.value(t) + "s";
             msg(player, "  t=" + tLbl, ChatFormatting.YELLOW);
             bookLines.add("  t=" + tLbl);
             Map<String, Double> vals = result.tranData.get(t);
@@ -1802,7 +1858,7 @@ public class SimulatePacket {
                     probe.label +
                     "]: " +
                     (v != null
-                        ? ComponentEditScreen.formatValue(v) + " V"
+                        ? SiFormat.value(v) + " V"
                         : "N/A");
                 msg(player, line, ChatFormatting.AQUA);
                 bookLines.add(line);
@@ -2263,9 +2319,9 @@ public class SimulatePacket {
                     extraction.userCommands, extraction.userPlots);
             case "DC" -> {
                 try {
-                    dcStartV = ComponentEditScreen.parseSI(dcStart1);
-                    dcStopV  = ComponentEditScreen.parseSI(dcStop1);
-                    dcStepV  = ComponentEditScreen.parseSI(dcStep1);
+                    dcStartV = SiFormat.parse(dcStart1);
+                    dcStopV  = SiFormat.parse(dcStop1);
+                    dcStepV  = SiFormat.parse(dcStep1);
                 } catch (NumberFormatException nfe) {
                     msg(player, "DC range fields must parse as numbers.", ChatFormatting.RED);
                     return;
@@ -2331,7 +2387,7 @@ public class SimulatePacket {
                     List<Double> sorted = new ArrayList<>(step.acData.keySet());
                     Collections.sort(sorted);
                     if (freqAxis == null) freqAxis = sorted;
-                    String suffix = "@" + ComponentEditScreen.formatValue(sweepValues.get(i)) + varUnit;
+                    String suffix = "@" + SiFormat.value(sweepValues.get(i)) + varUnit;
                     collectSweepSeries(step.acData, sorted, suffix, true,
                             effectiveProbes, cpList, extraction.userPlots,
                             voltData, currData, probeUnits);
@@ -2355,7 +2411,7 @@ public class SimulatePacket {
                     List<Double> sorted = new ArrayList<>(step.tranData.keySet());
                     Collections.sort(sorted);
                     if (timeAxis == null) timeAxis = sorted;
-                    String suffix = "@" + ComponentEditScreen.formatValue(sweepValues.get(i)) + varUnit;
+                    String suffix = "@" + SiFormat.value(sweepValues.get(i)) + varUnit;
                     collectSweepSeries(step.tranData, sorted, suffix, false,
                             effectiveProbes, cpList, extraction.userPlots,
                             voltData, currData, probeUnits);
@@ -2388,7 +2444,7 @@ public class SimulatePacket {
                     List<Double> sorted = new ArrayList<>(step.dcData.keySet());
                     Collections.sort(sorted);
                     if (dcAxis == null) dcAxis = sorted;
-                    String suffix = "@" + ComponentEditScreen.formatValue(sweepValues.get(i)) + varUnit;
+                    String suffix = "@" + SiFormat.value(sweepValues.get(i)) + varUnit;
                     collectSweepSeries(step.dcData, sorted, suffix, false,
                             effectiveProbes, cpList, extraction.userPlots,
                             voltData, currData, probeUnits);
@@ -2420,11 +2476,11 @@ public class SimulatePacket {
                     validSweep.add(sweepValues.get(i));
                     if (!step.deviceOps.isEmpty()) {
                         opFrames.add(opFrame(opRefs,
-                                varName + "=" + ComponentEditScreen.formatValue(sweepValues.get(i)) + varUnit,
+                                varName + "=" + SiFormat.value(sweepValues.get(i)) + varUnit,
                                 step.deviceOps, extraction));
                     }
                     String secHdr = "--- " + varName + "="
-                            + ComponentEditScreen.formatValue(sweepValues.get(i)) + varUnit + " ---";
+                            + SiFormat.value(sweepValues.get(i)) + varUnit + " ---";
                     msg(player, secHdr, ChatFormatting.YELLOW);
                     bookLines.add(secHdr);
                     for (NetlistBuilder.ProbeInfo probe : plotted(effectiveProbes)) {
@@ -2584,9 +2640,9 @@ public class SimulatePacket {
             case "DC" -> {
                 double dcStartV, dcStopV, dcStepV;
                 try {
-                    dcStartV = ComponentEditScreen.parseSI(dcStart1);
-                    dcStopV  = ComponentEditScreen.parseSI(dcStop1);
-                    dcStepV  = ComponentEditScreen.parseSI(dcStep1);
+                    dcStartV = SiFormat.parse(dcStart1);
+                    dcStopV  = SiFormat.parse(dcStop1);
+                    dcStepV  = SiFormat.parse(dcStep1);
                 } catch (NumberFormatException nfe) {
                     msg(player, "DC range fields must parse as numbers.", ChatFormatting.RED);
                     return;
@@ -2818,10 +2874,10 @@ public class SimulatePacket {
         for (double v : vals) var += (v - mean) * (v - mean);
         double sd = n > 1 ? Math.sqrt(var / (n - 1)) : 0;
         double min = Collections.min(vals), max = Collections.max(vals);
-        return name + ": mean=" + ComponentEditScreen.formatValue(mean)
-                + "  sd=" + ComponentEditScreen.formatValue(sd)
-                + "  min=" + ComponentEditScreen.formatValue(min)
-                + "  max=" + ComponentEditScreen.formatValue(max)
+        return name + ": mean=" + SiFormat.value(mean)
+                + "  sd=" + SiFormat.value(sd)
+                + "  min=" + SiFormat.value(min)
+                + "  max=" + SiFormat.value(max)
                 + "  (n=" + n + ")";
     }
 
@@ -2955,7 +3011,7 @@ public class SimulatePacket {
         for (double val : sweepValues) {
             String secHdr =
                 "--- " +
-                ComponentEditScreen.formatValue(val) +
+                SiFormat.value(val) +
                 varUnit +
                 " ---";
             msg(player, secHdr, ChatFormatting.YELLOW);
@@ -2979,9 +3035,9 @@ public class SimulatePacket {
                 if (firstIteration) {
                     appendNetlistToBook(bookLines, netlist,
                             "Netlist (iter 1 of " + sweepValues.size() * tempValues.size() + ", "
-                                    + varName + "=" + ComponentEditScreen.formatValue(val)
+                                    + varName + "=" + SiFormat.value(val)
                                     + varUnit
-                                    + (multiTemp ? (", T=" + ComponentEditScreen.formatValue(T) + "C") : "")
+                                    + (multiTemp ? (", T=" + SiFormat.value(T) + "C") : "")
                                     + ")");
                     firstIteration = false;
                 }
@@ -2992,7 +3048,7 @@ public class SimulatePacket {
                         .filter(l -> !l.isBlank())
                         .findFirst()
                         .orElse("unknown error");
-                    String label = multiTemp ? ("  Error @T=" + ComponentEditScreen.formatValue(T) + "C: ") : "  Error: ";
+                    String label = multiTemp ? ("  Error @T=" + SiFormat.value(T) + "C: ") : "  Error: ";
                     msg(player, label + first, ChatFormatting.RED);
                     bookLines.add(label + first);
                     resultsPerTemp.put(T, null);
@@ -3015,15 +3071,15 @@ public class SimulatePacket {
                 NgSpiceRunner.Result result = resultsPerTemp.get(T);
                 String suffix = tempSuffix(T, multiTemp);
                 if (result != null && !result.deviceOps.isEmpty()) {
-                    String fl = ComponentEditScreen.formatValue(val) + varUnit
-                            + (multiTemp ? " @" + ComponentEditScreen.formatValue(T) + "C" : "");
+                    String fl = SiFormat.value(val) + varUnit
+                            + (multiTemp ? " @" + SiFormat.value(T) + "C" : "");
                     opFrames.add(opFrame(opRefs, fl, result.deviceOps, extraction));
                 }
                 for (NetlistBuilder.ProbeInfo probe : plotted(effectiveProbes)) {
                     Double v = result != null ? result.values.get("v(" + probe.netName + ")") : null;
                     voltData.get(probe.label + suffix).add(v != null ? v : 0.0);
                     if (result != null) {
-                        String tag = multiTemp ? ("@" + ComponentEditScreen.formatValue(T) + "C") : "";
+                        String tag = multiTemp ? ("@" + SiFormat.value(T) + "C") : "";
                         String line = "  [" + probe.label + tag + "]: " + result.getNodeVoltage(probe.netName);
                         msg(player, line, ChatFormatting.AQUA);
                         bookLines.add(line);
@@ -3033,7 +3089,7 @@ public class SimulatePacket {
                     Double i = result != null ? result.values.get("i(vm" + (k + 1) + ")") : null;
                     currData.get(cpList.get(k).label + suffix).add(i != null ? i : 0.0);
                     if (result != null) {
-                        String tag = multiTemp ? ("@" + ComponentEditScreen.formatValue(T) + "C") : "";
+                        String tag = multiTemp ? ("@" + SiFormat.value(T) + "C") : "";
                         String line = "  [" + cpList.get(k).label + tag + "]: " + result.getBranchCurrent("vm" + (k + 1));
                         msg(player, line, ChatFormatting.LIGHT_PURPLE);
                         bookLines.add(line);
@@ -3132,10 +3188,10 @@ public class SimulatePacket {
         boolean firstIteration = true;
         for (double val : sweepValues) {
             for (double T : tempValues) {
-                String tempLbl = multiTemp ? (", T=" + ComponentEditScreen.formatValue(T) + "C") : "";
+                String tempLbl = multiTemp ? (", T=" + SiFormat.value(T) + "C") : "";
                 String secHdr =
                     "--- " +
-                    ComponentEditScreen.formatValue(val) +
+                    SiFormat.value(val) +
                     varUnit + tempLbl +
                     " (AC) ---";
                 msg(player, secHdr, ChatFormatting.YELLOW);
@@ -3157,7 +3213,7 @@ public class SimulatePacket {
                 if (firstIteration) {
                     appendNetlistToBook(bookLines, netlist,
                             "Netlist (iter 1 of " + sweepValues.size() * tempValues.size() + ", "
-                                    + varName + "=" + ComponentEditScreen.formatValue(val)
+                                    + varName + "=" + SiFormat.value(val)
                                     + varUnit + tempLbl + ")");
                     firstIteration = false;
                 }
@@ -3187,7 +3243,7 @@ public class SimulatePacket {
                 if (freqAxis == null) freqAxis = sortedFreqs;
 
                 String stepSuffix =
-                    "@" + ComponentEditScreen.formatValue(val) + varUnit
+                    "@" + SiFormat.value(val) + varUnit
                     + tempSuffix(T, multiTemp);
                 for (NetlistBuilder.ProbeInfo probe : plotted(effectiveProbes)) {
                     String seriesName = probe.label + stepSuffix;
@@ -3294,10 +3350,10 @@ public class SimulatePacket {
         boolean firstIteration = true;
         for (double val : sweepValues) {
             for (double T : tempValues) {
-                String tempLbl = multiTemp ? (", T=" + ComponentEditScreen.formatValue(T) + "C") : "";
+                String tempLbl = multiTemp ? (", T=" + SiFormat.value(T) + "C") : "";
                 String secHdr =
                     "--- " +
-                    ComponentEditScreen.formatValue(val) +
+                    SiFormat.value(val) +
                     varUnit + tempLbl +
                     " (TRAN) ---";
                 msg(player, secHdr, ChatFormatting.YELLOW);
@@ -3318,7 +3374,7 @@ public class SimulatePacket {
                 if (firstIteration) {
                     appendNetlistToBook(bookLines, netlist,
                             "Netlist (iter 1 of " + sweepValues.size() * tempValues.size() + ", "
-                                    + varName + "=" + ComponentEditScreen.formatValue(val)
+                                    + varName + "=" + SiFormat.value(val)
                                     + varUnit + tempLbl + ")");
                     firstIteration = false;
                 }
@@ -3350,7 +3406,7 @@ public class SimulatePacket {
                 if (timeAxis == null) timeAxis = sortedTimes;
 
                 String stepSuffix =
-                    "@" + ComponentEditScreen.formatValue(val) + varUnit
+                    "@" + SiFormat.value(val) + varUnit
                     + tempSuffix(T, multiTemp);
                 for (NetlistBuilder.ProbeInfo probe : plotted(effectiveProbes)) {
                     String seriesName = probe.label + stepSuffix;
@@ -3457,9 +3513,9 @@ public class SimulatePacket {
         }
         double start1, stop1, step1;
         try {
-            start1 = ComponentEditScreen.parseSI(dcStart1);
-            stop1  = ComponentEditScreen.parseSI(dcStop1);
-            step1  = ComponentEditScreen.parseSI(dcStep1);
+            start1 = SiFormat.parse(dcStart1);
+            stop1  = SiFormat.parse(dcStop1);
+            step1  = SiFormat.parse(dcStep1);
         } catch (NumberFormatException nfe) {
             msg(player, "DC range fields must parse as numbers.", ChatFormatting.RED);
             return;
@@ -3476,7 +3532,7 @@ public class SimulatePacket {
 
         DcAccum acc = new DcAccum();
         for (double val : sweepValues) {
-            String subHdr = "--- " + varName + "=" + ComponentEditScreen.formatValue(val) + varUnit + " ---";
+            String subHdr = "--- " + varName + "=" + SiFormat.value(val) + varUnit + " ---";
             msg(player, subHdr, ChatFormatting.YELLOW);
             bookLines.add(subHdr);
 
@@ -3488,7 +3544,7 @@ public class SimulatePacket {
                     extraction.userCommands, extraction.userPlots)
                     .withSubcircuitDevices(extraction.subcircuitDevices);
 
-            String suffix = "@" + varName + "=" + ComponentEditScreen.formatValue(val) + varUnit;
+            String suffix = "@" + varName + "=" + SiFormat.value(val) + varUnit;
             runDcInner(player, inner, effectiveProbes,
                     dcSource1.trim(), start1, stop1, step1,
                     suffix, tempC, bookLines, acc);
@@ -3562,7 +3618,7 @@ public class SimulatePacket {
 
         boolean firstIteration = true;
         for (double T : sweepTemps) {
-            String secHdr = "--- " + ComponentEditScreen.formatValue(T) + "C ---";
+            String secHdr = "--- " + SiFormat.value(T) + "C ---";
             msg(player, secHdr, ChatFormatting.YELLOW);
             bookLines.add(secHdr);
 
@@ -3581,7 +3637,7 @@ public class SimulatePacket {
             if (firstIteration) {
                 appendNetlistToBook(bookLines, netlist,
                         "Netlist (iter 1 of " + sweepTemps.size() + ", T="
-                                + ComponentEditScreen.formatValue(T) + "C)");
+                                + SiFormat.value(T) + "C)");
                 firstIteration = false;
             }
             NgSpiceRunner.Result result = NgSpiceRunner.run(netlist, ngBehavior);
@@ -3607,7 +3663,7 @@ public class SimulatePacket {
             validSweep.add(T);
             if (!result.deviceOps.isEmpty()) {
                 opFrames.add(opFrame(opRefs,
-                        ComponentEditScreen.formatValue(T) + "C", result.deviceOps, extraction));
+                        SiFormat.value(T) + "C", result.deviceOps, extraction));
             }
             for (NetlistBuilder.ProbeInfo probe : plotted(probes)) {
                 Double v = result.values.get("v(" + probe.netName + ")");
@@ -3708,7 +3764,7 @@ public class SimulatePacket {
 
         boolean firstIteration = true;
         for (double T : tempValues) {
-            String secHdr = "--- " + ComponentEditScreen.formatValue(T) + "C (AC) ---";
+            String secHdr = "--- " + SiFormat.value(T) + "C (AC) ---";
             msg(player, secHdr, ChatFormatting.YELLOW);
             bookLines.add(secHdr);
 
@@ -3724,7 +3780,7 @@ public class SimulatePacket {
             if (firstIteration) {
                 appendNetlistToBook(bookLines, netlist,
                         "Netlist (iter 1 of " + tempValues.size() + ", T="
-                                + ComponentEditScreen.formatValue(T) + "C)");
+                                + SiFormat.value(T) + "C)");
                 firstIteration = false;
             }
             NgSpiceRunner.Result result = NgSpiceRunner.run(netlist, ngBehavior);
@@ -3829,7 +3885,7 @@ public class SimulatePacket {
 
         boolean firstIteration = true;
         for (double T : tempValues) {
-            String secHdr = "--- " + ComponentEditScreen.formatValue(T) + "C (TRAN) ---";
+            String secHdr = "--- " + SiFormat.value(T) + "C (TRAN) ---";
             msg(player, secHdr, ChatFormatting.YELLOW);
             bookLines.add(secHdr);
 
@@ -3845,7 +3901,7 @@ public class SimulatePacket {
             if (firstIteration) {
                 appendNetlistToBook(bookLines, netlist,
                         "Netlist (iter 1 of " + tempValues.size() + ", T="
-                                + ComponentEditScreen.formatValue(T) + "C)");
+                                + SiFormat.value(T) + "C)");
                 firstIteration = false;
             }
             NgSpiceRunner.Result result = NgSpiceRunner.run(netlist, ngBehavior);
@@ -4317,9 +4373,9 @@ public class SimulatePacket {
             if (parts.length != 3) throw new IllegalArgumentException(
                 "range must be start:stop:step"
             );
-            double start = ComponentEditScreen.parseSI(parts[0].trim());
-            double stop = ComponentEditScreen.parseSI(parts[1].trim());
-            double step = ComponentEditScreen.parseSI(parts[2].trim());
+            double start = SiFormat.parse(parts[0].trim());
+            double stop = SiFormat.parse(parts[1].trim());
+            double step = SiFormat.parse(parts[2].trim());
             if (step == 0) throw new IllegalArgumentException(
                 "step cannot be zero"
             );
@@ -4345,7 +4401,7 @@ public class SimulatePacket {
             .filter(t -> !t.isEmpty())
             .map(t -> {
                 try {
-                    return ComponentEditScreen.parseSI(t);
+                    return SiFormat.parse(t);
                 } catch (NumberFormatException e) {
                     throw new IllegalArgumentException(
                         "cannot parse '" + t + "'"
@@ -4422,11 +4478,14 @@ public class SimulatePacket {
 
     /**
      * Standard netlist post-processing applied by every analysis path:
-     * scalar {@code .param} declarations from Param blocks, then the
-     * {@code .temp} override.
+     * user subcircuit definitions, the built-in generic models any of them
+     * (or the top level) reference, scalar {@code .param} declarations from
+     * Param blocks, then the {@code .temp} override. View Netlist goes through
+     * here too, so it shows exactly the deck that runs.
      */
     private String prepareNetlist(String netlist, double tempC) {
-        return injectTemp(injectParams(injectSubcktDefs(netlist, activeSubcktDefs), activeParamDefs), tempC);
+        String withSubckts = BuiltinModels.inject(injectSubcktDefs(netlist, activeSubcktDefs));
+        return injectTemp(injectParams(withSubckts, activeParamDefs), tempC);
     }
 
     /**
@@ -4488,7 +4547,7 @@ public class SimulatePacket {
                         || trimmed.startsWith(".tran ")
                         || trimmed.startsWith(".dc ")
                         || trimmed.startsWith(".noise ")) {
-                    out.append(String.format(java.util.Locale.ROOT, ".temp %g%n", tempC));
+                    out.append(String.format(java.util.Locale.ROOT, ".temp %g\n", tempC));
                     injected = true;
                 }
             }

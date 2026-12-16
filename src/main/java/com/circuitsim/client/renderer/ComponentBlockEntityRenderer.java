@@ -367,7 +367,7 @@ public class ComponentBlockEntityRenderer
             lines.add("L: " + (!lExpr.isEmpty() ? lExpr : formatIcLength(l, um)));
             lines.add("mult: " + (!multExpr.isEmpty()
                     ? multExpr
-                    : ComponentEditScreen.trimTrailingZeros(String.format("%.6f", mult))));
+                    : ComponentEditScreen.trimTrailingZeros(String.format(java.util.Locale.ROOT, "%.6f", mult))));
             lines.add("NF: " + (!nfExpr.isEmpty() ? nfExpr : String.valueOf(nf)));
         }
 
@@ -382,7 +382,7 @@ public class ComponentBlockEntityRenderer
      */
     private static String formatIcLength(double v, boolean microns) {
         return microns
-                ? ComponentEditScreen.trimTrailingZeros(String.format("%.6f", v)) + "um"
+                ? ComponentEditScreen.trimTrailingZeros(String.format(java.util.Locale.ROOT, "%.6f", v)) + "um"
                 : ComponentEditScreen.formatValue(v) + "m";
     }
 

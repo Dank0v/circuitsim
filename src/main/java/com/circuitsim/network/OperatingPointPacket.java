@@ -1,6 +1,5 @@
 package com.circuitsim.network;
 
-import com.circuitsim.client.ClientOpData;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.FriendlyByteBuf;
 
@@ -190,9 +189,5 @@ public class OperatingPointPacket {
 
     public List<Frame> frames() {
         return frames;
-    }
-
-    public void handle() {
-        ClientOpData.setData(frames);
     }
 }

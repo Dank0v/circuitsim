@@ -46,7 +46,7 @@ public class AmplifierUpdatePacket {
 
     public AmplifierUpdatePacket(FriendlyByteBuf buf) {
         this.pos             = buf.readBlockPos();
-        this.modelName       = buf.readUtf(64);
+        this.modelName = NetText.line(buf.readUtf(64));
         this.componentNumber = buf.readInt();
         this.offsetEnabled   = buf.readBoolean();
         this.mirrored        = buf.readBoolean();
@@ -69,6 +69,7 @@ public class AmplifierUpdatePacket {
         if (player == null) return;
         Level level = player.level();
         if (!level.isLoaded(pos)) return;
+        if (!PacketGuard.mayEdit(player, pos)) return;
 
         BlockState state = level.getBlockState(pos);
         if (!(state.getBlock() instanceof AmplifierBlock)) return;

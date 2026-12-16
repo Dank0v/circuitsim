@@ -1,17 +1,20 @@
 package com.circuitsim.network;
 
-import com.circuitsim.screen.GraphScreen;
-import net.minecraft.client.Minecraft;
 import net.minecraft.network.FriendlyByteBuf;
-import net.minecraftforge.network.NetworkEvent;
+import net.minecraft.server.level.ServerPlayer;
 
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Carries the full set of probe series for one simulation session to the
- * client so {@link GraphScreen} can let the player flip between plots (and
+ * The full set of probe series for one simulation session, sent to the
+ * client so the graph screen can let the player flip between plots (and
  * stack two at once) without round-tripping to the server for each change.
+ *
+ * <p>Not a packet of its own: a long run is easily over Minecraft's 1 MiB
+ * packet limit, so {@link #sendTo} sends it in pieces with
+ * {@link ChunkedPayloadPacket} and the client reads it back with
+ * {@link #read}.
  *
  * <p>The X axis ({@code sweepValues}) is shared by every series — that's why
  * it's sent once. Each probe contributes its own Y-value list plus an
@@ -20,23 +23,23 @@ import java.util.List;
  */
 public class GraphDataPacket {
 
-    private final String              sweepComponentName;
-    private final String              sweepUnit;
-    private final boolean             isLogFrequency;
+    public final String sweepComponentName;
+    public final String sweepUnit;
+    public final boolean isLogFrequency;
     /** When true the GraphScreen opens with the log-Y toggle already on. */
-    private final boolean             defaultLogY;
+    public final boolean defaultLogY;
     /**
      * Session id of the companion FFT result set (ngspice-computed spectra of
      * this transient run's probed signals), or -1 when none. Drives the FFT
      * button on the GraphScreen.
      */
-    private final int                 fftSessionId;
-    private final List<Double>        sweepValues;
-    private final List<String>        probeNames;
-    private final List<List<Double>>  probeData;
-    private final List<String>        probeUnits;
+    public final int fftSessionId;
+    public final List<Double> sweepValues;
+    public final List<String> probeNames;
+    public final List<List<Double>> probeData;
+    public final List<String> probeUnits;
     /** Index into {@code probeNames} of the probe to preselect in slot 1. */
-    private final int                 initialIndex;
+    public final int initialIndex;
 
     public GraphDataPacket(String sweepComponentName, String sweepUnit, boolean isLogFrequency,
                            boolean defaultLogY, int fftSessionId,
@@ -55,65 +58,78 @@ public class GraphDataPacket {
         this.initialIndex       = initialIndex;
     }
 
-    public GraphDataPacket(FriendlyByteBuf buf) {
-        this.sweepComponentName = buf.readUtf(64);
-        this.sweepUnit          = buf.readUtf(16);
-        this.isLogFrequency     = buf.readBoolean();
-        this.defaultLogY        = buf.readBoolean();
-        this.fftSessionId       = buf.readInt();
+    /** Reads what {@link #write} wrote. */
+    public static GraphDataPacket read(FriendlyByteBuf buf) {
+        String sweepComponentName = buf.readUtf(256);
+        String sweepUnit          = buf.readUtf(64);
+        boolean isLogFrequency    = buf.readBoolean();
+        boolean defaultLogY       = buf.readBoolean();
+        int fftSessionId          = buf.readInt();
 
-        int xCount = buf.readInt();
-        this.sweepValues = new ArrayList<>(xCount);
-        for (int i = 0; i < xCount; i++) sweepValues.add(buf.readDouble());
-
-        int nProbes = buf.readInt();
-        this.probeNames = new ArrayList<>(nProbes);
-        for (int i = 0; i < nProbes; i++) probeNames.add(buf.readUtf(256));
-        this.probeData = new ArrayList<>(nProbes);
+        List<Double> sweepValues = readSeries(buf);
+        int nProbes = buf.readVarInt();
+        List<String> probeNames = new ArrayList<>(Math.min(nProbes, 1024));
+        List<List<Double>> probeData = new ArrayList<>(Math.min(nProbes, 1024));
+        List<String> probeUnits = new ArrayList<>(Math.min(nProbes, 1024));
         for (int i = 0; i < nProbes; i++) {
-            int len = buf.readInt();
-            List<Double> series = new ArrayList<>(len);
-            for (int j = 0; j < len; j++) series.add(buf.readDouble());
-            probeData.add(series);
+            probeNames.add(buf.readUtf(1024));
+            probeUnits.add(buf.readUtf(64));
+            probeData.add(readSeries(buf));
         }
-        this.probeUnits = new ArrayList<>(nProbes);
-        for (int i = 0; i < nProbes; i++) probeUnits.add(buf.readUtf(16));
-
-        this.initialIndex = buf.readInt();
+        int initialIndex = buf.readVarInt();
+        return new GraphDataPacket(sweepComponentName, sweepUnit, isLogFrequency, defaultLogY,
+                fftSessionId, sweepValues, probeNames, probeData, probeUnits, initialIndex);
     }
 
-    public void encode(FriendlyByteBuf buf) {
-        buf.writeUtf(sweepComponentName, 64);
-        buf.writeUtf(sweepUnit,          16);
+    public void write(FriendlyByteBuf buf) {
+        NetText.write(buf, sweepComponentName, 256);
+        NetText.write(buf, sweepUnit, 64);
         buf.writeBoolean(isLogFrequency);
         buf.writeBoolean(defaultLogY);
         buf.writeInt(fftSessionId);
 
-        buf.writeInt(sweepValues.size());
-        for (double v : sweepValues) buf.writeDouble(v);
-
-        buf.writeInt(probeNames.size());
-        for (String n : probeNames) buf.writeUtf(n, 256);
-        for (List<Double> series : probeData) {
-            buf.writeInt(series.size());
-            for (double v : series) buf.writeDouble(v);
+        writeSeries(buf, sweepValues);
+        buf.writeVarInt(probeNames.size());
+        for (int i = 0; i < probeNames.size(); i++) {
+            NetText.write(buf, probeNames.get(i), 1024);
+            NetText.write(buf, i < probeUnits.size() ? probeUnits.get(i) : "", 64);
+            writeSeries(buf, i < probeData.size() ? probeData.get(i) : List.of());
         }
-        for (String u : probeUnits) buf.writeUtf(u, 16);
-
-        buf.writeInt(initialIndex);
+        buf.writeVarInt(initialIndex);
     }
 
-    public static GraphDataPacket decode(FriendlyByteBuf buf) {
-        return new GraphDataPacket(buf);
+    private static void writeSeries(FriendlyByteBuf buf, List<Double> series) {
+        if (series == null) series = List.of();
+        buf.writeVarInt(series.size());
+        for (Double v : series) buf.writeDouble(v == null ? Double.NaN : v);
     }
 
-    public void handle(NetworkEvent.Context ctx) {
-        ctx.enqueueWork(() ->
-                Minecraft.getInstance().setScreen(
-                        new GraphScreen(sweepComponentName, sweepUnit, isLogFrequency,
-                                defaultLogY, fftSessionId,
-                                sweepValues, probeNames, probeData, probeUnits, initialIndex))
-        );
-        ctx.setPacketHandled(true);
+    private static List<Double> readSeries(FriendlyByteBuf buf) {
+        int n = buf.readVarInt();
+        // Each value is 8 bytes: a count the buffer can't hold is corrupt.
+        if (n < 0 || n > buf.readableBytes() / 8) {
+            throw new IllegalArgumentException("graph series of " + n + " values in "
+                    + buf.readableBytes() + " bytes");
+        }
+        List<Double> series = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) series.add(buf.readDouble());
+        return series;
+    }
+
+    /**
+     * Sends this graph to {@code player} in pieces.
+     *
+     * @return false when it is too big to send ({@link ChunkedPayloadPacket#MAX_TOTAL_BYTES});
+     *         the player has been told why
+     */
+    public boolean sendTo(ServerPlayer player) {
+        int size = ChunkedPayloadPacket.send(player, ChunkedPayloadPacket.Kind.GRAPH, this::write);
+        if (size <= ChunkedPayloadPacket.MAX_TOTAL_BYTES) return true;
+        player.displayClientMessage(net.minecraft.network.chat.Component.literal(
+                "[CircuitSim] This graph is too big to show (" + ChunkedPayloadPacket.megabytes(size)
+                        + ", the limit is " + ChunkedPayloadPacket.megabytes(ChunkedPayloadPacket.MAX_TOTAL_BYTES)
+                        + "). Use fewer points (a larger step) or fewer probes.")
+                .withStyle(net.minecraft.ChatFormatting.RED), false);
+        return false;
     }
 }

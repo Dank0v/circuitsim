@@ -40,8 +40,7 @@ public class TransformerBlock extends Controlled2x3Block {
         if (anchor == null) return InteractionResult.PASS;
 
         if (level.isClientSide) {
-            net.minecraft.client.Minecraft.getInstance().setScreen(
-                    new com.circuitsim.screen.TransformerEditScreen(anchor));
+            com.circuitsim.client.ClientHooks.openTransformerScreen(anchor);
         }
         return InteractionResult.SUCCESS;
     }

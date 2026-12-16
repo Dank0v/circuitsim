@@ -60,8 +60,7 @@ public class SimulateBlock extends Block implements EntityBlock {
         if (!level.isClientSide) return InteractionResult.SUCCESS;
 
         // Open the analysis-selector screen on the client side
-        net.minecraft.client.Minecraft.getInstance().setScreen(
-                new com.circuitsim.screen.SimulateEditScreen(pos));
+        com.circuitsim.client.ClientHooks.openSimulateScreen(pos);
 
         return InteractionResult.SUCCESS;
     }

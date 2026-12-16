@@ -17,7 +17,8 @@ import net.minecraft.world.level.block.entity.BlockEntity;
  * Right-click any of the 25 cells to open; the {@code pos} stored here is
  * the anchor cell. Lets the player set:
  * <ul>
- *   <li>Model name — subcircuit name from the included .lib file
+ *   <li>Model name — subcircuit name from the included .lib file;
+ *       blank uses the built-in generic op-amp
  *   <li>X-index — manual netlist index ({@code X<n>}), 0 = auto
  *   <li>Offset toggle — 5-pin vs 7-pin variant
  * </ul>
@@ -75,8 +76,8 @@ public class AmplifierEditScreen extends Screen {
         }
 
         modelField = makeBox(px + 16, py + Y_MODEL_FIELD, W - 32, savedModel);
-        modelField.setSuggestion(savedModel.isEmpty() ? "e.g. LM741, AD648A" : "");
-        modelField.setResponder(t -> modelField.setSuggestion(t.isEmpty() ? "e.g. LM741, AD648A" : ""));
+        modelField.setSuggestion(savedModel.isEmpty() ? "generic op-amp, or e.g. LM741" : "");
+        modelField.setResponder(t -> modelField.setSuggestion(t.isEmpty() ? "generic op-amp, or e.g. LM741" : ""));
         modelField.setMaxLength(64);
 
         numberField = makeBox(px + 16, py + Y_NUMBER_FIELD, 80,

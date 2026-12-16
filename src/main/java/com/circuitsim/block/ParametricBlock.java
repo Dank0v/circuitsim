@@ -1,7 +1,6 @@
 package com.circuitsim.block;
 
 import com.circuitsim.blockentity.ComponentBlockEntity;
-import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
@@ -34,8 +33,7 @@ public class ParametricBlock extends BaseComponentBlock {
         if (!level.isClientSide) return InteractionResult.SUCCESS;
         BlockEntity be = level.getBlockEntity(pos);
         if (be instanceof ComponentBlockEntity) {
-            Minecraft.getInstance().setScreen(
-                    new com.circuitsim.screen.ParametricEditScreen(pos));
+            com.circuitsim.client.ClientHooks.openParametricScreen(pos);
         }
         return InteractionResult.SUCCESS;
     }

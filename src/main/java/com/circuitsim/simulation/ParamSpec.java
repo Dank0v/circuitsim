@@ -1,6 +1,5 @@
 package com.circuitsim.simulation;
 
-import com.circuitsim.screen.ComponentEditScreen;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -99,7 +98,7 @@ public final class ParamSpec {
             String name  = line.substring(0, eq).strip();
             String value = line.substring(eq + 1).strip();
 
-            if (!ComponentEditScreen.isIdentifier(name)) {
+            if (!SiFormat.isIdentifier(name)) {
                 out.errors.add("Line " + lineNo + ": '" + name
                         + "' is not a valid identifier");
                 continue;
@@ -129,7 +128,7 @@ public final class ParamSpec {
                     values = parseList(value);
                     sweep  = values.size() > 1;
                 } else {
-                    values = List.of(ComponentEditScreen.parseSI(value));
+                    values = List.of(SiFormat.parse(value));
                     sweep  = false;
                 }
             } catch (IllegalArgumentException e) {   // includes NumberFormatException
@@ -165,9 +164,9 @@ public final class ParamSpec {
         if (parts.length != 3) {
             throw new IllegalArgumentException("range must be start:stop:step");
         }
-        double start = ComponentEditScreen.parseSI(parts[0].strip());
-        double stop  = ComponentEditScreen.parseSI(parts[1].strip());
-        double step  = ComponentEditScreen.parseSI(parts[2].strip());
+        double start = SiFormat.parse(parts[0].strip());
+        double stop  = SiFormat.parse(parts[1].strip());
+        double step  = SiFormat.parse(parts[2].strip());
         if (step == 0) throw new IllegalArgumentException("step cannot be zero");
         if (step > 0 && stop < start || step < 0 && stop > start) {
             throw new IllegalArgumentException("step direction never reaches stop");
@@ -188,12 +187,26 @@ public final class ParamSpec {
             String t = tok.strip();
             if (t.isEmpty()) continue;
             try {
-                vals.add(ComponentEditScreen.parseSI(t));
+                vals.add(SiFormat.parse(t));
             } catch (NumberFormatException e) {
                 throw new IllegalArgumentException("cannot parse '" + t + "'");
             }
             if (vals.size() > MAX_SWEEP_VALUES) break;
         }
         return vals;
+    }
+
+    /**
+     * Splits the old single-variable {@code "name=values"} label format into
+     * {@code [name, values]}, empty strings when not set. Old saves still carry
+     * it; the extractor and the Param screen migrate it.
+     */
+    public static String[] parseLegacySpec(String raw) {
+        if (raw == null) return new String[]{"", ""};
+        int idx = raw.indexOf('=');
+        if (idx < 0) return new String[]{"", ""};
+        String name   = raw.substring(0, idx).trim();
+        String values = raw.substring(idx + 1).trim();
+        return new String[]{name, values};
     }
 }

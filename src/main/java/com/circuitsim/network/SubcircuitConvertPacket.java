@@ -46,7 +46,7 @@ public class SubcircuitConvertPacket {
 
     public SubcircuitConvertPacket(FriendlyByteBuf buf) {
         this.pos = buf.readBlockPos();
-        this.name = buf.readUtf(64);
+        this.name = NetText.line(buf.readUtf(64));
     }
 
     public void encode(FriendlyByteBuf buf) {
@@ -66,6 +66,7 @@ public class SubcircuitConvertPacket {
         if (player == null) return;
         if (!(player.level() instanceof ServerLevel level)) return;
         if (!level.isLoaded(pos)) return;
+        if (!PacketGuard.mayEdit(player, pos)) return;
         if (!(level.getBlockState(pos).getBlock() instanceof SubcircuitConverterBlock)) return;
 
         // 1. Collect the connected schematic (everything but the converter).
@@ -73,6 +74,14 @@ public class SubcircuitConvertPacket {
         if (positions.isEmpty()) {
             fail(player, "No connected circuit found next to the converter.");
             return;
+        }
+        // Converting removes every block of the circuit, so the player must be
+        // allowed to change each one (spawn protection, world border).
+        for (BlockPos p : positions) {
+            if (!level.mayInteract(player, p)) {
+                fail(player, "Part of this circuit is in a protected area.");
+                return;
+            }
         }
 
         // 2. Extract for the netlist.

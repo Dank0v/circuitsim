@@ -45,8 +45,7 @@ public class SubcircuitConverterBlock extends Block {
     public InteractionResult use(BlockState state, Level level, BlockPos pos,
                                   Player player, InteractionHand hand, BlockHitResult hit) {
         if (!level.isClientSide) return InteractionResult.SUCCESS;
-        net.minecraft.client.Minecraft.getInstance().setScreen(
-                new com.circuitsim.screen.SubcircuitConverterScreen(pos));
+        com.circuitsim.client.ClientHooks.openSubcircuitConverterScreen(pos);
         return InteractionResult.SUCCESS;
     }
 }

@@ -229,28 +229,28 @@ public class ComponentUpdatePacket {
     public ComponentUpdatePacket(FriendlyByteBuf buf) {
         this.pos             = buf.readBlockPos();
         this.value           = buf.readDouble();
-        this.sourceType      = buf.readUtf(64);
+        this.sourceType = NetText.line(buf.readUtf(64));
         this.frequency       = buf.readDouble();
-        this.label           = buf.readUtf(256);
-        this.modelName       = buf.readUtf(128);
+        this.label = NetText.line(buf.readUtf(256));
+        this.modelName = NetText.line(buf.readUtf(128));
         this.wParam          = buf.readDouble();
         this.lParam          = buf.readDouble();
         this.multParam       = buf.readDouble();
         this.nfParam         = buf.readDouble();
-        this.pdkName         = buf.readUtf(32);
+        this.pdkName = NetText.line(buf.readUtf(32));
         this.componentNumber = buf.readVarInt();
         this.mirrored        = buf.readBoolean();
         this.pulseVLow       = buf.readDouble();
         this.pulseTr         = buf.readDouble();
         this.pulseTf         = buf.readDouble();
         this.pulsePw         = buf.readDouble();
-        this.valueExpr       = buf.readUtf(64);
-        this.wExpr           = buf.readUtf(64);
-        this.lExpr           = buf.readUtf(64);
-        this.multExpr        = buf.readUtf(64);
-        this.nfExpr          = buf.readUtf(64);
+        this.valueExpr = NetText.line(buf.readUtf(64));
+        this.wExpr = NetText.line(buf.readUtf(64));
+        this.lExpr = NetText.line(buf.readUtf(64));
+        this.multExpr = NetText.line(buf.readUtf(64));
+        this.nfExpr = NetText.line(buf.readUtf(64));
         this.acValue         = buf.readDouble();
-        this.acValueExpr     = buf.readUtf(64);
+        this.acValueExpr = NetText.line(buf.readUtf(64));
         this.probeNoPlot     = buf.readBoolean();
         this.rNoiseless      = buf.readBoolean();
         this.subcktPin       = buf.readBoolean();
@@ -299,6 +299,7 @@ public class ComponentUpdatePacket {
         if (player == null) return;
         Level level = player.level();
         if (!level.isLoaded(pos)) return;
+        if (!PacketGuard.mayEdit(player, pos)) return;
         BlockEntity be = level.getBlockEntity(pos);
         if (be instanceof ComponentBlockEntity cbe) {
             cbe.setValue(value);

@@ -56,8 +56,8 @@ public class DiscreteNmosEditScreen extends Screen {
         }
 
         modelField = makeBox(px + 16, py + Y_MODEL_FIELD, W - 32, savedModel);
-        modelField.setSuggestion(savedModel.isEmpty() ? "e.g. MMFT3055VL/ON, IRF540" : "");
-        modelField.setResponder(t -> modelField.setSuggestion(t.isEmpty() ? "e.g. MMFT3055VL/ON, IRF540" : ""));
+        modelField.setSuggestion(savedModel.isEmpty() ? "generic NMOS, or e.g. IRF540" : "");
+        modelField.setResponder(t -> modelField.setSuggestion(t.isEmpty() ? "generic NMOS, or e.g. IRF540" : ""));
         modelField.setMaxLength(64);
 
         numberField = makeBox(px + 16, py + Y_NUMBER_FIELD, 80,

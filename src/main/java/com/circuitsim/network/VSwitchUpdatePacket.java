@@ -43,7 +43,7 @@ public class VSwitchUpdatePacket {
         this.vh              = buf.readDouble();
         this.ron             = buf.readDouble();
         this.roff            = buf.readDouble();
-        this.initState       = buf.readUtf(8);
+        this.initState = NetText.line(buf.readUtf(8));
         this.componentNumber = buf.readInt();
     }
 
@@ -66,6 +66,7 @@ public class VSwitchUpdatePacket {
         if (player == null) return;
         Level level = player.level();
         if (!level.isLoaded(pos)) return;
+        if (!PacketGuard.mayEdit(player, pos)) return;
 
         BlockState state = level.getBlockState(pos);
         if (!(state.getBlock() instanceof VSwitchBlock)) return;

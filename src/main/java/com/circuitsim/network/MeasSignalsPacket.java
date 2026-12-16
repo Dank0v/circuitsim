@@ -52,8 +52,4 @@ public class MeasSignalsPacket {
     public static MeasSignalsPacket decode(FriendlyByteBuf buf) {
         return new MeasSignalsPacket(buf);
     }
-
-    public void handle() {
-        com.circuitsim.screen.MeasBuilderScreen.onSignals(this);
-    }
 }
